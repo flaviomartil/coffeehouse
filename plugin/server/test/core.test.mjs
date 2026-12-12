@@ -301,9 +301,9 @@ test("a folder under the person's cache folder is spare, and a lookalike isn't",
 });
 
 test("an empty or relative $XDG_CACHE_HOME is ignored, and ~/.cache is the default", () => {
-  const home = os.homedir();
+  const home = "/home/tester";
   const project = path.join(process.cwd(), "some-project");
-  for (const value of ["", "."]) {
+  for (const value of ["", ".", "relative-cache"]) {
     assert.ok(!isSpareFolder(project, { XDG_CACHE_HOME: value }, home), `"${value}" doesn't make the working folder a cache`);
     assert.ok(isSpareFolder(path.join(home, ".cache", "checkout"), { XDG_CACHE_HOME: value }, home), `"${value}" falls back to ~/.cache`);
   }
