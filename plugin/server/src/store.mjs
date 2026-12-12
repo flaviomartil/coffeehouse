@@ -107,7 +107,7 @@ export function isSpareFolder(dir, env = process.env, userHome = os.homedir()) {
   const at = path.resolve(dir).split(path.sep).join("/");
   if (at.includes("/.claude/spares/") || at.includes("/Claude/scratch-workspaces/")) return true;
   const xdg = env.XDG_CACHE_HOME;
-  const cacheRoot = xdg && path.isAbsolute(xdg) ? xdg : path.join(userHome, ".cache");
+  const cacheRoot = typeof xdg === "string" && xdg && path.isAbsolute(xdg) ? xdg : path.join(userHome, ".cache");
   const cache = path.resolve(cacheRoot).split(path.sep).join("/");
   return at.startsWith(cache + "/");
 }
