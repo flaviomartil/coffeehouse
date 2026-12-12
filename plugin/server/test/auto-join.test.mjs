@@ -108,7 +108,8 @@ test("a repo under the person's cache folder isn't joined or offered by itself",
     assert.equal(autoJoinPlan({ home, projectDir: repo }), null, "not joined by itself");
     assert.equal(publishedHere(repo), null, "not offered");
   } finally {
-    process.env.XDG_CACHE_HOME = before;
+    if (before === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = before;
   }
   fs.rmSync(cache, { recursive: true, force: true });
 });

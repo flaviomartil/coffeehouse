@@ -41038,7 +41038,9 @@ function isPluginData(dir) {
 function isSpareFolder(dir, env = process.env, userHome = os.homedir()) {
   const at = path3.resolve(dir).split(path3.sep).join("/");
   if (at.includes("/.claude/spares/") || at.includes("/Claude/scratch-workspaces/")) return true;
-  const cache = path3.resolve(env.XDG_CACHE_HOME ?? path3.join(userHome, ".cache")).split(path3.sep).join("/");
+  const xdg = env.XDG_CACHE_HOME;
+  const cacheRoot = xdg && path3.isAbsolute(xdg) ? xdg : path3.join(userHome, ".cache");
+  const cache = path3.resolve(cacheRoot).split(path3.sep).join("/");
   return at.startsWith(cache + "/");
 }
 function adoptRooms(home2, oldHome) {

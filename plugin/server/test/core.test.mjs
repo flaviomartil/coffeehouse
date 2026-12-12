@@ -300,6 +300,17 @@ test("a folder under the person's cache folder is spare, and a lookalike isn't",
   fs.rmSync(cache, { recursive: true, force: true });
 });
 
+test("an empty or relative $XDG_CACHE_HOME is ignored, and ~/.cache is the default", () => {
+  const home = os.homedir();
+  const project = path.join(process.cwd(), "some-project");
+  for (const value of ["", "."]) {
+    assert.ok(!isSpareFolder(project, { XDG_CACHE_HOME: value }, home), `"${value}" doesn't make the working folder a cache`);
+    assert.ok(isSpareFolder(path.join(home, ".cache", "checkout"), { XDG_CACHE_HOME: value }, home), `"${value}" falls back to ~/.cache`);
+  }
+  assert.ok(isSpareFolder(path.join(home, ".cache", "checkout"), {}, home), "~/.cache when unset");
+  assert.ok(!isSpareFolder(path.join(home, "work", "todos"), {}, home));
+});
+
 test("a room saved under the wrong folder moves to the right one", () => {
   const home = tmpHome();
   const spare = new Store(home, "/home/x/.claude/spares/spare-1");
