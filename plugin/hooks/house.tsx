@@ -507,6 +507,15 @@ function toFoot($: EngineInterface): void {
   void $.ui.scroll({ in: PANE, to: 'end' }).catch(() => undefined)
 }
 
+// In a terminal, where home is the coffeehouse (For you, Waiting on), the
+// pane opens at its top: at its foot, all but the last of it is out of
+// sight. Set as the pane opens; its first drawing with home does it, so a
+// coffeehouse not read yet when it opens still opens at the top.
+let topPending = false
+function toTop($: EngineInterface): void {
+  void $.ui.scroll({ in: PANE, to: 'start' }).catch(() => undefined)
+}
+
 async function openHouse($: EngineInterface): Promise<void> {
   await $.store.delete(CLOSED)
   // The pane opens on this folder's own coffeehouse.
@@ -522,7 +531,12 @@ async function openHouse($: EngineInterface): Promise<void> {
     ticking = true
     $.clock.every(POLL_MS, () => void (open ? poll($).catch(() => undefined) : undefined))
   }
-  await $.ui.open({ id: PANE, title: TITLE })
+  // Above the prompt the pane gets a third of the window unless it asks:
+  // in a terminal that is about ten rows, and For you is out of sight. A
+  // size the person dragged to still wins, and a pane docked beside the
+  // transcript ignores it.
+  topPending = true
+  await $.ui.open({ id: PANE, title: TITLE, rows: 24 })
   toFoot($)
 }
 
@@ -583,6 +597,10 @@ export const houseHooks: Hooks = on => {
     const { Box, Text, Button, Markdown, Input, ...rest } = $.ui.resolve(e)
     const v = await read($, view)
     if (!v) return <Text dimColor>Reading the coffeehouse…</Text>
+    if (topPending && v.kind === 'room' && v.moves) {
+      topPending = false
+      if (e.surface === 'terminal') toTop($)
+    }
     if (v.kind === 'error') {
       return (
         <Box flexDirection="column" gap="sm">
