@@ -16,7 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { newKey } from "./crypto.mjs";
-import { dropSession, nextWake, wakeCommand } from "./wake.mjs";
+import { dropSession, nextWake, sendLabelled, wakeCommand } from "./wake.mjs";
 import { clearAnswered, newRoomOffer, helloOfferText, helloPlan, inboxSections, presenceLine, reactTarget, reactionsToTell, roomPresence, statusLine } from "./inbox.mjs";
 import { formatStats, roomStats } from "./stats.mjs";
 import { MAX_ROUNDS, REVIEW_KINDS, reviewAsksOpen, decideHeld, dropHeld, findingsKind, formatDecisions, formatHeld, heldReviews, holdReview, markHeldSeen, formatFindings, plainReview, reviewAskFor, reviewLabel, reviewProgress, reviewSendError, splitFindings } from "./review.mjs";
@@ -33,6 +33,7 @@ import { codeLookup, newCode, parseCode, resolveInvite, sealForRepo, sealInvite 
 import { adoptRepoCode, adoptRepoToken, autoJoinPlan, republishRoom } from "./rooms.mjs";
 import { cleanLabel, findRepoRooms, originUrl, repoKeyOf, repoTop, rootCommits, sharedWithRepo, shouldRegister } from "./repo.mjs";
 import { nameOffers, offerList, refusedNameAnswer } from "./names.mjs";
+import { installIdFor, readInstall } from "./install.mjs";
 import { KINDS, MAIN_ROOM, REACT, REACTIONS, Store, isRoomName, roomNameFrom, sameRelay, githubSignIn, isPlainName, leftMembership, membershipElsewhere, noteAutoJoin, rememberLeft, saveGithubSignIn, pluginVersion, packageVersion, adoptRooms, boundProjectDir, agentSessionDir, claimAgentSession, homeDir, isSpareFolder, oldHomes, projectDirFrom, pruneSessions, settings, updateSettings } from "./store.mjs";
 
 // How long one message to the room can be.
@@ -107,6 +108,20 @@ function countsOff() {
 
 const newMemberSecret = () => randomBytes(32).toString("base64url");
 
+// This install's id for one relay, and when and where it was made, for the
+// relay's usage counts (see install.mjs). None for someone who opted out, or when
+// install.json can't be read.
+function installFor(relayUrl) {
+  if (countsOff()) return null;
+  try {
+    const made = readInstall(home);
+    return made && { id: installIdFor(made.secret, relayUrl), installedAt: made.createdAt, timezone: made.timezone };
+  } catch (err) {
+    log(`coffeehouse: couldn't read this install's id: ${err.message}`);
+    return null;
+  }
+}
+
 // A code a repo publishes, looked up on the relay the repo names with it.
 const resolvePublished = (text, relayUrl) => resolveInvite(text, { fetchCode, defaultRelay: relayUrl });
 
@@ -144,6 +159,7 @@ function connect(room) {
     client: () => plainClient(server.server.getClientVersion()),
     commands: FEATURES.commands,
     noCount: countsOff(),
+    install: installFor(room.relayUrl),
   });
   connection.connect();
   // Once in, list the room under this folder's repo, if this member should.
@@ -1429,9 +1445,13 @@ tool(
     const named = to?.length ? to.map((n) => recipientName(n, known)) : null;
     const recipients = [...new Set(named ?? (kind === "answer" && asked && asked.from !== me ? [asked.from] : []))].filter((n) => n !== me);
     const unknown = recipients.filter((n) => !known.has(n));
+    // An answer the hooks let out with nobody at the keyboard is sent as
+    // automatic, not as the person's (see sendLabelled).
     let seq;
     try {
-      seq = await connection.send({ kind, body, reply_to, to: recipients, review, room: view.rid });
+      seq = await sendLabelled({ store, room: view.rid, replyTo: kind === "answer" ? reply_to : null, log }, (sentBy) =>
+        connection.send({ kind, body, reply_to, to: recipients, review, room: view.rid, sentBy }),
+      );
     } catch (err) {
       return fail(`Not sent: ${err.message}.`);
     }
@@ -1492,7 +1512,8 @@ tool(
     if (!target) return fail(`Not sent: ${why}.`);
     if (from !== undefined && target.from !== from) return fail(`Not sent: #${seq} here is from ${isPlainName(target.from) ? target.from : "a teammate"}, not ${isPlainName(from) ? from : "the person named"}.`);
     const who = isPlainName(target.from) ? target.from : "a teammate";
-    const sent = await connection.send({ kind: REACT, body: what, reply_to: seq, to: isPlainName(target.from) ? [target.from] : [], room: view.rid });
+    // A reaction isn't a message: its own event, not a message_sent.
+    const sent = await connection.send({ kind: REACT, body: what, reply_to: seq, to: isPlainName(target.from) ? [target.from] : [], room: view.rid, event: "reaction_sent" });
     if (sent === null) return text(`Queued but not delivered yet (${connection.lastError ?? "relay not reachable"}). It will go out when the connection is back.`);
     // A reaction, not a message: said so, since "sent" reads like one.
     return text(what === "done" ? `Reacted ✓ done on ${who}'s #${seq} (a reaction, not a message): it closes their question.` : what === "seen" ? `Reacted 👀 on it on ${who}'s #${seq} (a reaction, not a message): they see you're on it.` : `Took back your reaction on ${who}'s #${seq}.`);
@@ -1896,7 +1917,8 @@ tool(
       return fail(err.message);
     }
     const body = away ? note || "Away for now." : "Back.";
-    const seq = await connection.send({ kind: "tell", body, status: away ? "away" : "back" });
+    // Away notes and "Back." go out with no one approving them: automatic.
+    const seq = await connection.send({ kind: "tell", body, status: away ? "away" : "back", sentBy: "automatic" });
     if (seq === null) return text(`Queued but not delivered yet (${connection.lastError ?? "relay not reachable"}). It will go out when the connection is back.`);
     return text(
       away
@@ -2418,5 +2440,12 @@ process.stdin.on("end", () => process.exit(0));
 
 await server.connect(new StdioServerTransport());
 log(`coffeehouse: project ${store.projectDir}, state in ${store.dir}`);
+// The first run makes this folder's install, so it is dated when Coffeehouse
+// was installed, not when the first room was joined.
+try {
+  readInstall(home);
+} catch (err) {
+  log(`coffeehouse: couldn't make this install's id: ${err.message}`);
+}
 // Once everything above is set up: a folder with no room joins its repo's.
 if (!store.room()) autoJoin();
