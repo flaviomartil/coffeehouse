@@ -10,7 +10,8 @@ const ASKED = { waitingOnMe: [{ who: 'Shrish', quote: 'Which branch are you on?'
 // `pane`: this client takes the /house command ('broken': but can't open the pane).
 // `roomShown`: the room pane is on screen when a wake starts.
 // `noNode`: what scripts/node.sh says when it finds no Node. `noSh`: there is no sh to run it with.
-type Options = { noNode?: string; noSh?: boolean; exitCode?: number; draft?: string; claimed?: boolean; denyRun?: string; pane?: boolean | 'broken'; roomShown?: boolean; inside?: (path: string) => boolean | 'fail'; skill?: (name: string) => { ok: boolean; why?: string } | 'fail'; rules?: 'none'; answerable?: (seq: number, to: string[]) => { ok: boolean; why?: string } | 'fail' }
+type Options = { noNode?: string; noSh?: boolean; exitCode?: number; draft?: string; claimed?: boolean; denyRun?: string; pane?: boolean | 'broken'; roomShown?: boolean; inside?: (path: string) => boolean | 'fail'; skill?: (name: string) => { ok: boolean; why?: string } | 'fail'; rules?: 'none'; answerable?: (seq: number, to: string[]) => { ok: boolean; why?: string } | 'fail'; sendcheck?: object | 'fail'; ask?: string | 'dismissed'; surfaces?: string[]; own?: 'ask' | 'allow'; okay?: 'used' | 'fail'; sendFails?: boolean }
+const OKAY = { to: ['Anay'], about: 'PR 193', at: 1234 }
 
 // What check-inbox's prompt hook gives the agent for a one-line wake: the
 // rules the module passed with its claim on the message.
@@ -27,6 +28,7 @@ function engine(on: any, outputs: object[], ticks: number, opts: Options = {}) {
     lines: [] as string[],
     late: [] as string[],
     claims: [] as string[],
+    claimedBy: [] as string[],
     envs: [] as unknown[],
     logs: [] as string[],
     sends: [] as string[],
@@ -37,6 +39,8 @@ function engine(on: any, outputs: object[], ticks: number, opts: Options = {}) {
     opened: [] as string[],
     filled: [] as string[],
     suggested: [] as string[],
+    marks: [] as string[],
+    asked: [] as any[],
     heard: [] as string[],
   }
   let poll = 0
@@ -66,8 +70,16 @@ function engine(on: any, outputs: object[], ticks: number, opts: Options = {}) {
     shown.commands.push(`/${e.command}${e.args ? ` ${e.args}` : ''}`)
     return { text: '' }
   })
-  on('tool.call', (_: unknown, e: { tool: string; kind: string; grouped?: boolean }) => {
+  on('tool.call', (_: unknown, e: { tool: string; kind: string; grouped?: boolean; questions?: any[] }) => {
+    // The dialog of a first send ($.ui.ask), and what the person picks in it.
+    if (e.tool === 'AskUserQuestion') {
+      const q = e.questions![0]
+      shown.asked.push({ question: q.question, options: q.options.map((o: any) => o.label) })
+      if (opts.ask === undefined || opts.ask === 'dismissed') return { deny: 'dismissed' }
+      return { result: { questions: e.questions, answers: { [q.question]: opts.ask } } }
+    }
     if (e.tool === INBOX) shown.inboxCalls.push(e.grouped)
+    if (e.tool === SEND && opts.sendFails) return { result: 'Not sent.', isError: true }
     shown.sends.push(e.tool === SEND ? e.kind : e.tool)
     return { result: 'Sent as #9.' }
   })
@@ -88,9 +100,11 @@ function engine(on: any, outputs: object[], ticks: number, opts: Options = {}) {
     if (opts.denyRun) return { deny: opts.denyRun }
     // A claim carries the rules the module wrote for the turn, for the
     // prompt hook to give it.
-    if (e.argv.at(-3) === 'wake') {
-      shown.claims.push(e.argv.at(-2) as string)
-      rulesText = e.argv.at(-1) as string
+    // The session's id comes last.
+    if (e.argv.at(-4) === 'wake') {
+      shown.claims.push(e.argv.at(-3) as string)
+      rulesText = e.argv.at(-2) as string
+      shown.claimedBy.push(e.argv.at(-1) as string)
       return { value: { exitCode: 0, stdout: JSON.stringify({ claimed }), stderr: '' } }
     }
     // What the mod notes in the local store: an answer sent for the person
@@ -121,6 +135,27 @@ function engine(on: any, outputs: object[], ticks: number, opts: Options = {}) {
       const said = opts.answerable ? opts.answerable(Number(e.argv.at(-2)), JSON.parse(e.argv.at(-1) as string)) : { ok: true }
       if (said === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'store unreadable' } }
       return { value: { exitCode: 0, stdout: JSON.stringify(said), stderr: '' } }
+    }
+    // What check-inbox says of a send before it goes, and what is noted after.
+    if (e.argv.at(-3) === 'sendcheck') {
+      if (opts.sendcheck === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'store unreadable' } }
+      return { value: { exitCode: 0, stdout: JSON.stringify(opts.sendcheck ?? { mode: 'manual' }), stderr: '' } }
+    }
+    // A yes given ahead, crossed off before its message goes (`okay`: 'used'
+    // when another session got it, 'fail' when it can't be written).
+    if (e.argv.at(-2) === 'take-okay') {
+      shown.marks.push(`take-okay ${e.argv.at(-1)}`)
+      if (opts.okay === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'disk full' } }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ taken: opts.okay === 'used' ? null : OKAY }), stderr: '' } }
+    }
+    if (e.argv.at(-2) === 'return-okay') {
+      shown.marks.push(`return-okay ${e.argv.at(-1)}`)
+      return { value: { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' } }
+    }
+    const noted = e.argv.findIndex(a => a === 'sent' || a === 'mode')
+    if (noted > 0) {
+      shown.marks.push(e.argv.slice(noted).join(' '))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' } }
     }
     if (e.argv.at(-2) === 'skill') {
       const said = opts.skill ? opts.skill(e.argv.at(-1) as string) : { ok: false, why: 'not checked' }
@@ -995,7 +1030,7 @@ test('with auto-answer off, a woken turn sends nothing at all: an answer waits o
   expect(shown.suggested).toEqual(['1 HubSpot form.'])
   expect(answer.deny).toContain('kept, not sent')
   expect(answer.deny).toContain("waits on that question's card in the room pane")
-  expect(tell.deny).toContain('auto-answer is off')
+  expect(tell.deny).toContain('answers here wait for your user')
   expect(shown.sends).toEqual([])
 })
 
@@ -1292,7 +1327,7 @@ test("a turn woken for a review may review it: the review tool's reading actions
   expect(allowed).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
   expect(results[8].deny).toContain('review with the review tool (checkout, diff, read, check, report)')
   expect(results[17].deny).toContain('Bash as called here is none of those')
-  expect(results.at(-1).deny).toContain('auto-answer is off, so nothing can be sent')
+  expect(results.at(-1).deny).toContain('answers here wait for your user, so nothing can be sent')
   expect(shown.sends).toEqual([REVIEW_TOOL, REVIEW_TOOL, REVIEW_TOOL, REVIEW_TOOL, REVIEW_TOOL, 'Read', 'Grep', 'Glob'])
   expect(shown.suggested).toEqual([])
 })
@@ -1531,6 +1566,146 @@ test('with no coffeehouse, the button keeps its word beside a docked pane and gi
   ui = await $.ui.mount({ plugin: 'coffeehouse', surface: 'terminal', component: 'AbovePrompt', props: { ...BAND, bodyColumns: 48 } })
   expect((await ui.find({ type: 'Button', key: 'room' }))?.props.label).toBe('/house')
   await ui.unmount()
+})
+
+// Auto and manual (/coffeehouse:mode): what happens to a send in a turn
+// Coffeehouse didn't start.
+const TYPED = { kind: 'composer' }
+async function inTurn($: any, on: any, text: string | null, send: object, before = '') {
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+  await start($)
+  if (before) await $.turn.complete({ answer: before, durationMs: 1, isAborted: false, reason: 'answer', turnId: 't0' })
+  await $.prompt.submit({ text: text ?? 'a background task finished', turnId: undefined, wait: false, origin: text === null ? { kind: 'task-notification' } : TYPED })
+  await $.turn.start({ text: text ?? 'a background task finished', turnId: 't1' })
+  return $.tool.call({ tool: SEND, ...send })
+}
+const REVIEW = { kind: 'ask', to: ['Anay'], body: 'Please review PR 193.' }
+
+test('in auto, what the person asks for goes with no question', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true } })
+  const sent = await inTurn($, on, 'ask anay to review this', REVIEW)
+  expect(sent.deny).toBe(undefined)
+  expect(shown.sends).toEqual(['ask'])
+  expect(shown.asked).toEqual([])
+  expect(shown.marks).toEqual(['sent 9'])
+})
+
+test('the first send asks once, with the whole message and three choices; Always allow turns auto on', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: null }, ask: 'Always allow (recommended)' })
+  await inTurn($, on, 'ask anay to review this', REVIEW)
+  expect(shown.asked.length).toBe(1)
+  expect(shown.asked[0].options).toEqual(['Always allow (recommended)', 'Allow once', "Don't send"])
+  expect(shown.asked[0].question).toContain('Message to Anay:\n\n"Please review PR 193."')
+  expect(shown.asked[0].question).toContain('/coffeehouse:mode manual')
+  expect(shown.marks).toEqual(['mode auto'])
+  expect(shown.sends).toEqual(['ask'])
+})
+
+test('Allow once sends that one and keeps no choice', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: null }, ask: 'Allow once' })
+  await inTurn($, on, 'ask anay to review this', REVIEW)
+  expect(shown.marks).toEqual([])
+  expect(shown.sends).toEqual(['ask'])
+})
+
+for (const [ask, says] of [["Don't send", "Don't send"], ['dismissed', 'closed the question'], ['say PR 194 instead', 'say PR 194 instead']] as const) {
+  test(`a first send answered with ${ask} sends nothing and chooses nothing`, async ($, on) => {
+    const shown = engine(on, [NONE], 0, { sendcheck: { mode: null }, ask })
+    const r = await inTurn($, on, 'ask anay to review this', REVIEW)
+    expect(r.deny).toContain(says)
+    expect(shown.sends).toEqual([])
+    expect(shown.marks).toEqual([])
+  })
+}
+
+test("in a turn nobody typed, a message goes only when the person said it could go when ready", async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, okay: 1234 } })
+  await inTurn($, on, null, REVIEW)
+  expect(shown.sends).toEqual(['ask'])
+  expect(shown.marks).toEqual(['take-okay 1234', 'sent 9'])
+  expect(shown.logs).toEqual(['Coffeehouse sent Anay the message you asked for: Please review PR 193.'])
+})
+for (const okay of ['used', 'fail'] as const) {
+  test(`a yes given ahead that is ${okay === 'used' ? 'already used' : "not crossed off"} sends nothing`, async ($, on) => {
+    const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, okay: 1234 }, okay })
+    expect((await inTurn($, on, null, REVIEW)).deny).toContain('used already')
+    expect(shown.sends).toEqual([])
+    expect(shown.marks).toEqual(['take-okay 1234'])
+  })
+}
+test('a yes given ahead is put back when its message was refused', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, okay: 1234 }, sendFails: true })
+  await inTurn($, on, null, REVIEW)
+  expect(shown.marks).toEqual(['take-okay 1234', `return-okay ${JSON.stringify(OKAY)}`])
+})
+test('in a turn nobody typed, any other message is refused in auto', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, okay: null } })
+  expect((await inTurn($, on, null, REVIEW)).deny).toContain("hasn't asked for this message")
+  expect(shown.sends).toEqual([])
+})
+test('with nobody there and nothing chosen, no dialog opens', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: null } })
+  await inTurn($, on, null, REVIEW)
+  expect(shown.asked).toEqual([])
+})
+
+// The engine asks the permission check within the call, so these say what
+// goes out when the person's own settings allow every send: with nobody to
+// answer Claude Code's prompt here, what is asked about doesn't go.
+const DRAFTED = 'Riley wants access. Suggested reply to #14:\n\n> Granted until Friday.\n\nSend it?'
+for (const [typed, goes] of [['fix the flaky test first', false], ['yes', true]] as const) {
+  test(`a shown answer to an access request ${goes ? 'goes' : 'is asked about'} when the person types "${typed}"`, async ($, on) => {
+    on('tool.check', () => ({ decision: 'allow' }))
+    const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, passedOn: true, asker: 'Riley' } })
+    const sent = await inTurn($, on, typed, { kind: 'answer', reply_to: 14, body: 'Granted until Friday.' }, DRAFTED)
+    expect(shown.sends).toEqual(goes ? ['answer'] : [])
+    expect(sent.isError === true).toBe(!goes)
+  })
+}
+for (const mode of ['auto', 'manual'] as const) {
+  test(`in ${mode}, a message with a key in it is asked about, though the person typed it and allows every send`, async ($, on) => {
+    on('tool.check', () => ({ decision: 'allow' }))
+    const shown = engine(on, [NONE], 0, { sendcheck: { mode, answers: true, secret: true } })
+    const key = `AKIA${'ABCDEFGHIJKLMNOP'}`
+    const sent = await inTurn($, on, `tell Anay the key is ${key}`, { kind: 'tell', to: ['Anay'], body: `The key is ${key}` })
+    expect(shown.sends).toEqual([])
+    expect(sent.isError).toBe(true)
+  })
+}
+
+test('a question that arrives mid-turn is answered in auto, whatever the turn was about', async ($, on) => {
+  const shown = engine(on, [NONE], 0, { sendcheck: { mode: 'auto', answers: true, open: true, asker: 'Anay' } })
+  await inTurn($, on, 'fix the failing test', { kind: 'answer', reply_to: 4, body: 'On main.' })
+  expect(shown.sends).toEqual(['answer'])
+  expect(shown.asked).toEqual([])
+})
+
+// The desktop app runs a session with no terminal: isInteractive is false
+// there, so it was never woken, and questions sat unanswered (2026-12-14).
+test('a session the desktop app draws is woken for a question; a -p run is not', async ($, on) => {
+  const shown = engine(on, [{ ...NONE, autoAnswer: true }, ...Array(6).fill({ ...QUESTION, autoAnswer: true })], 6)
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  await start($, false)
+  expect(shown.claims).toEqual(['1'])
+  expect(shown.claimedBy).toEqual(['s1'])
+})
+for (const surfaces of [['vscode'], ['web'], ['mobile'], ['sdk'], []]) {
+  test(`a session with no terminal drawn by ${surfaces[0] ?? 'nothing'} is not woken`, async ($, on) => {
+    const shown = engine(on, [{ ...NONE, autoAnswer: true }, ...Array(6).fill({ ...QUESTION, autoAnswer: true })], 6)
+    on('session.surfaces', () => ({ value: surfaces }) as any)
+    await start($, false)
+    expect(shown.claims).toEqual([])
+  })
+}
+
+test('a question another session read and left wakes an idle one, with the way to read it', async ($, on) => {
+  const left = { ...NONE, autoAnswer: true, mode: 'auto', openAsk: { seq: 7, from: 'Anay', agent: 'Claude' } }
+  const shown = engine(on, [{ ...NONE, autoAnswer: true }, left], 1)
+  await start($)
+  expect(shown.lines[0]).toContain("A Coffeehouse question from Anay's Claude")
+  expect(shown.prompts[0]).toContain('#7 asks me something')
+  expect(shown.prompts[0]).toContain('history tool')
 })
 
 // A session nobody typed in isn't interrupted for messages; only this module
