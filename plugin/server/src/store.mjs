@@ -4,6 +4,8 @@
 // <home>/projects/<project-key>/   (home is ~/.coffeehouse, see homeDir)
 //   room.json         the room this project is in: invite, my name
 //   messages.jsonl    every decrypted message, in seq order
+//   asked-reviews.json  which of them ask, in words, for a review (this
+//                     device's own reading: see decideAsked)
 //   reactions.jsonl   every reaction (✓ done, 👀 seen), in seq order: kept
 //                     apart so an older plugin reading this folder (another
 //                     session not yet updated) never shows one as a message
@@ -17,6 +19,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { repoInvite } from "./invite.mjs";
+
+const ASKED_FILE = "asked-reviews.json";
+// Longer than git, gh and the connection's next round of looking take.
+export const ASKED_HOLD_MS = 60_000;
 
 export const KINDS = ["tell", "ask", "answer"];
 // A reaction to a teammate's message: done (✓, dealt with; it closes their
@@ -143,13 +149,19 @@ export function adoptRooms(home, oldHome) {
 }
 
 // One person's choices, for all their rooms: <home>/settings.json.
-//   autoAnswer   answer a teammate's question without the person, from a
-//                turn started while the session sat idle. Off unless true.
+//   mode         "auto" or "manual": how messages go out (mode.mjs, with
+//                modeAt, when it was chosen, and answerIn, the published
+//                coffeehouses questions are answered in). Absent until chosen.
+//   autoAnswer   the switch before mode: answer a teammate's question without
+//                the person, from a turn started while the session sat idle.
+//                Off unless true. Choosing a mode writes it too.
 //   usageCounts  false asks a relay that counts usage to leave me out.
 //   reviewChecks commands my agent may run in a pull request's review copy,
 //                by name ({ "test": "npm ci && npm test" }); none unless set.
 //   autoJoin     false stops a session joining the room its repo publishes
 //                by itself (see autoJoinPlan in rooms.mjs); it offers it.
+//   look         the character picked in the room pane (badge.mjs's
+//                plainLook), shown to teammates in every coffeehouse.
 export function settings(home) {
   const file = path.join(home, "settings.json");
   try {
@@ -355,25 +367,43 @@ export function projectDirFrom(env = process.env, fallback = process.cwd()) {
 // app made (see isSpareFolder) counts only while the hook runs inside it.
 // The room pane, which runs the same script, tells it no `cwd` and gets the
 // current folder as CLAUDE_PROJECT_DIR.
+//
+// The filesystem's root and the home folder hold every folder, so neither is a
+// project a session moves within: a session that started in "/" (as one with
+// no folder chosen can) and moved to a folder of its own is in that folder,
+// not still in "/" and its room. Neither is reached by looking upwards either.
+// Found on 2026-12-13: a session in "/" moved to a new folder, left and
+// started a room there, and both rooms were kept as "/".
 export function hookProjectDir(env, cwd, bound, home = homeDir(env)) {
   if (!cwd) return projectDirFrom(env, process.cwd());
   const named = projectDirFrom(env, null);
-  const anchor = [named, bound].find((dir) => dir && !isSpareFolder(dir) && isWithin(cwd, dir));
+  const holdsAll = (dir) => dir && isEverything(dir) && !samePath(dir, cwd);
+  const anchor = [named, bound].find((dir) => dir && !isSpareFolder(dir) && !holdsAll(dir) && isWithin(cwd, dir));
   if (anchor) return roomFolderUpTo(cwd, anchor, home) ?? anchor;
   if (named && isSpareFolder(named) && isWithin(cwd, named)) return named;
   const repo = gitRoot(cwd);
   const found = roomFolderUpTo(cwd, repo, home);
   if (found) return found;
   if (repo) return repo;
-  return [bound, named].find((dir) => dir && !isSpareFolder(dir)) ?? cwd;
+  return [bound, named].find((dir) => dir && !isSpareFolder(dir) && !holdsAll(dir)) ?? cwd;
 }
+
+// The filesystem's root, or the person's home folder.
+function isEverything(dir, userHome = os.homedir()) {
+  const at = realOrResolved(dir);
+  return at === path.parse(at).root || at === realOrResolved(userHome);
+}
+const samePath = (a, b) => realOrResolved(a) === realOrResolved(b);
 
 // The nearest folder from `dir` up to `top` (or the filesystem's root) that
 // has a room on this machine or a published room; null when none does.
 function roomFolderUpTo(dir, top, home) {
   const stop = top ? realOrResolved(top) : null;
-  let at = realOrResolved(dir);
+  const start = realOrResolved(dir);
+  let at = start;
   for (;;) {
+    // Going up stops short of the root and the home folder (see hookProjectDir).
+    if (at !== start && at !== stop && isEverything(at)) return null;
     if (new Store(home, at).room() || repoInvite(at)) return at;
     if (at === stop) return null;
     const up = path.dirname(at);
@@ -485,7 +515,7 @@ export function pruneSessions(home) {
   }
 }
 
-function isAlive(pid) {
+export function isAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
@@ -640,7 +670,8 @@ export function quotedNote(body) {
 // This person's membership of a room, joined from another project folder (a
 // worktree or second clone of the same repo): its name and member secret, so
 // joining again keeps the name instead of being refused as taken.
-export function membershipElsewhere(home, relayUrl, roomId) {
+// exceptDir: a folder's own state dir, left out (when it is the one leaving).
+export function membershipElsewhere(home, relayUrl, roomId, exceptDir = null) {
   const projects = path.join(home, "projects");
   let dirs;
   try {
@@ -650,6 +681,7 @@ export function membershipElsewhere(home, relayUrl, roomId) {
     throw err;
   }
   for (const dir of dirs) {
+    if (exceptDir && path.join(projects, dir) === exceptDir) continue;
     let room;
     try {
       room = JSON.parse(fs.readFileSync(path.join(projects, dir, "room.json"), "utf8"));
@@ -662,10 +694,252 @@ export function membershipElsewhere(home, relayUrl, roomId) {
     } catch {
       continue;
     }
-    return { name: room.name, member: room.member };
+    return { name: room.name, member: room.member, ...(room.keyPair && { keyPair: room.keyPair }) };
   }
   return null;
 }
+
+// The relays of the rooms this person saved, in any folder, the most recently
+// saved first: the relays they already use (see pr-report.mjs). Unreadable
+// entries are skipped.
+export function savedRelays(home) {
+  const projects = path.join(home, "projects");
+  let dirs;
+  try {
+    dirs = fs.readdirSync(projects);
+  } catch {
+    return [];
+  }
+  const found = [];
+  for (const dir of dirs) {
+    const file = path.join(projects, dir, "room.json");
+    try {
+      const room = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (typeof room?.relayUrl === "string" && room.relayUrl) found.push({ url: room.relayUrl, at: fs.statSync(file).mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  return [...new Set(found.sort((a, b) => b.at - a.at).map((r) => r.url))];
+}
+
+// Runs fn holding the lock file `lock`: made with O_EXCL, waited on for up to
+// LOCK_WAIT_MS, and taken over once older than LOCK_STALE_MS (its holder hung
+// or died).
+function withLockFile(lock, fn) {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx", FILE_MODE));
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true });
+      } catch {
+        // Released meanwhile; try again.
+      }
+      if (Date.now() > deadline) throw new Error(`coffeehouse: timed out waiting for ${lock}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+// Wakes this person's sessions fired, by room and message, in the home
+// folder: one person can be in a room from several folders (a second clone,
+// a plain folder that joined with the same name), and each folder's own
+// claim (wakeSeq in its hook state) can't see the others'. The first of them
+// to claim a message here wakes for it; the rest don't. A review request
+// whose wake fired no longer waits for another (see reviewAsksWaiting).
+// The newest few hundred are kept.
+const WAKE_CLAIMS_FILE = "wake-claims.json";
+const WAKE_CLAIMS_MAX = 500;
+const claimKey = (roomId, seq) => `${roomId}:${seq}`;
+
+function wakeClaims(home) {
+  try {
+    const all = JSON.parse(fs.readFileSync(path.join(home, WAKE_CLAIMS_FILE), "utf8"));
+    return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+  } catch {
+    return {};
+  }
+}
+
+export function memberWakeFired(home, roomId, seq) {
+  return Number.isFinite(wakeClaims(home)[claimKey(roomId, seq)]);
+}
+
+// Claims the wake for message `seq` of room `roomId` for this person: true if
+// this call took it, false if one of their sessions already had.
+export function claimMemberWake(home, roomId, seq, now = Date.now()) {
+  fs.mkdirSync(home, { recursive: true, mode: DIR_MODE });
+  return withLockFile(path.join(home, "wake-claims.lock"), () => {
+    const all = wakeClaims(home);
+    const key = claimKey(roomId, seq);
+    if (Number.isFinite(all[key])) return false;
+    all[key] = now;
+    const kept = Object.fromEntries(
+      Object.entries(all)
+        .filter(([, at]) => Number.isFinite(at))
+        .sort(([, a], [, b]) => b - a)
+        .slice(0, WAKE_CLAIMS_MAX),
+    );
+    const file = path.join(home, WAKE_CLAIMS_FILE);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(kept, null, 2), { mode: FILE_MODE });
+    fs.renameSync(tmp, file);
+    return true;
+  });
+}
+
+// Memberships given up by leaving, so rejoining under the same name works.
+// Leaving asks the relay to free the name (see leaveRoom), but a relay from
+// before that, or one that can't be reached, keeps the name with the member
+// secret that first used it; leaving deletes the folder's room.json, and
+// with it the only copy of that secret, so a rejoin was refused as "taken".
+// The secret also keeps what it stands for besides the name (being the
+// room's creator, a private room's admission). Kept
+// in <home>/left.json with the same file mode as room keys, per room and
+// relay, and handed back only to a join of that same room on that same
+// relay under that same name (principle 5). One entry per room: the latest.
+const LEFT_FILE = "left.json";
+const LEFT_KEEP = 200;
+
+function readLeft(home) {
+  try {
+    const all = JSON.parse(fs.readFileSync(path.join(home, LEFT_FILE), "utf8"));
+    return Array.isArray(all) ? all : [];
+  } catch (err) {
+    if (err.code === "ENOENT" || err instanceof SyntaxError) return [];
+    throw err;
+  }
+}
+
+export function rememberLeft(home, room) {
+  if (typeof room?.member !== "string" || !isPlainName(room.name) || !room.room || !room.relayUrl) return;
+  const kept = readLeft(home).filter((e) => !(e.room === room.room && safeSameRelay(e.relayUrl, room.relayUrl)));
+  // The device's key pair for private rooms goes with the secret it belongs to.
+  kept.push({ relayUrl: room.relayUrl, room: room.room, name: room.name, member: room.member, ...(room.keyPair && { keyPair: room.keyPair }), at: Date.now() });
+  fs.mkdirSync(home, { recursive: true, mode: DIR_MODE });
+  const tmp = path.join(home, `${LEFT_FILE}.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(kept.slice(-LEFT_KEEP), null, 2), { mode: FILE_MODE });
+  fs.renameSync(tmp, path.join(home, LEFT_FILE));
+}
+
+// The member secret this person left the room with, if they rejoin under
+// the same name; null otherwise.
+export function leftMembership(home, relayUrl, roomId, name) {
+  const hit = readLeft(home)
+    .filter((e) => e.room === roomId && e.name === name && typeof e.member === "string" && safeSameRelay(e.relayUrl, relayUrl))
+    .pop();
+  return hit ? { name: hit.name, member: hit.member, ...(hit.keyPair && { keyPair: hit.keyPair }) } : null;
+}
+
+function safeSameRelay(a, b) {
+  try {
+    return sameRelay(a, b);
+  } catch {
+    return false;
+  }
+}
+
+// One coffeehouse, wherever it was joined from: its relay's origin and its
+// room id. Null for a room file that doesn't name both.
+export function houseKey(room) {
+  try {
+    return typeof room?.room === "string" && room.room ? `${new URL(room.relayUrl).origin}#${room.room}` : null;
+  } catch {
+    return null;
+  }
+}
+
+// The coffeehouses this person is in on this computer, from the room files
+// in <home>/projects: one per coffeehouse, however many folders joined it
+// (a repo's clones), the shortest path kept. A folder that is gone, or a
+// spare one, holds none. Read from those files alone, never git: the hooks
+// ask on every poll. [{ key, name, aliases, folder, store }], by name.
+// name: the folder's name, as people call a repo ("assign"), with the
+// folder above it when two share one. aliases: that name, the folder's
+// name and the coffeehouse's own label, lowercase, for finding it by what
+// the person typed.
+export function yourHouses(home) {
+  const projects = path.join(home, "projects");
+  let dirs;
+  try {
+    dirs = fs.readdirSync(projects);
+  } catch {
+    return [];
+  }
+  const byKey = new Map();
+  for (const d of dirs) {
+    let room;
+    try {
+      room = JSON.parse(fs.readFileSync(path.join(projects, d, "room.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    const key = houseKey(room);
+    const folder = room?.projectDir;
+    if (!key || typeof folder !== "string" || !isPlainName(room.name) || isSpareFolder(folder) || !fs.existsSync(folder)) continue;
+    const was = byKey.get(key);
+    if (was && was.folder.length <= folder.length) continue;
+    const store = new Store(home, folder);
+    // Only the folder whose state this is: a moved or copied file isn't.
+    if (store.dir !== path.join(projects, d)) continue;
+    byKey.set(key, { key, folder, label: typeof room.label === "string" ? room.label : "", store });
+  }
+  const houses = [...byKey.values()];
+  const base = (h) => path.basename(h.folder);
+  const shared = (h) => houses.filter((o) => base(o).toLowerCase() === base(h).toLowerCase()).length > 1;
+  return houses
+    .map((h) => {
+      const name = (shared(h) ? `${path.basename(path.dirname(h.folder))}/${base(h)}` : base(h)).slice(0, 60);
+      const aliases = [...new Set([name, base(h), h.label.trim()].filter(Boolean).map((a) => a.toLowerCase()))];
+      return { key: h.key, name, aliases, folder: h.folder, store: h.store };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Your coffeehouses other than the one `here` is in (a Store; null for a
+// folder in none). None when the person turned them off: "otherHouses":
+// false in settings.json.
+export function otherHouses(home, here = null) {
+  let off = false;
+  try {
+    off = settings(home).otherHouses === false;
+  } catch {
+    // An unreadable settings file says nothing about this.
+  }
+  if (off) return [];
+  const mine = here ? houseKey(here.room()) : null;
+  return yourHouses(home).filter((h) => h.key !== mine);
+}
+
+// A coffeehouse of yours, by what the person called it: its name, its
+// folder's name or its label, any case, a leading # dropped. Returns
+// { house } or { why } (none, or more than one, by that name).
+export function findHouse(houses, typed) {
+  const want = String(typed ?? "")
+    .trim()
+    .replace(/^#/, "")
+    .toLowerCase();
+  if (!want) return { why: "no coffeehouse named" };
+  const exact = houses.filter((h) => h.name.toLowerCase() === want);
+  const hits = exact.length ? exact : houses.filter((h) => h.aliases.includes(want));
+  if (hits.length === 1) return { house: hits[0] };
+  const all = houses.map((h) => `"${h.name}"`).join(", ");
+  if (hits.length > 1) return { why: `more than one of your coffeehouses is called "${want}": ${hits.map((h) => `"${h.name}" (${h.folder})`).join(", ")}` };
+  return { why: `you aren't in a coffeehouse called "${want}" on this computer${all ? `; yours are ${all}` : ""}` };
+}
+
+// How long a listener's claim on a coffeehouse lasts without a refresh: a
+// server refreshes it every couple of seconds while it runs.
+export const LISTENER_STALE_MS = 15_000;
 
 // What a room inside a coffeehouse may be called: lowercase letters, digits
 // and hyphens, like a branch or a channel. It is a teammate's text that
@@ -693,6 +967,8 @@ export function isRoomId(id) {
 // connection) is the coffeehouse's, and a room's view reads it from there.
 // reactionsTold: how far the reactions Claude was told of go, by message
 // number, which each room counts on its own.
+// Hook state that counts a room's messages by number (see clearRoomData).
+const HOOK_SEQ_MARKS = ["wakeSeq", "notifiedSeq", "toolNotifiedSeq", "toldFor", "stopToldFor", "lookedSeq", "repliesReadSeq", "pendingWake", "wakeReview", "wakeRulesText"];
 const ROOM_STATE = ["lastSeq", "readSeq", "receiptSeq", "reads", "unreadable", "reactionsTold"];
 
 export class Store {
@@ -807,12 +1083,19 @@ export class Store {
   // there: [{ id, name, unread, forMe, ask }]. ask: the oldest question
   // put to me there that nobody has answered, or null. id is null for main.
   elsewhere() {
+    return this.followed({ except: this.rid ?? MAIN_ROOM });
+  }
+
+  // Every room I follow in this coffeehouse, main first, each with what is
+  // new for me there, as elsewhere() gives it. except: a room left out, by
+  // id ("main" for main).
+  followed({ except = null } = {}) {
     const house = this.house();
     if (!house.room()) return [];
     const followed = house.rooms().list.filter((r) => r.joined);
     const views = [{ id: null, name: MAIN_ROOM, store: house }, ...followed.map((r) => ({ id: r.id, name: r.name, store: house.inner(r.id) }))];
     return views
-      .filter((v) => v.id !== this.rid)
+      .filter((v) => (v.id ?? MAIN_ROOM) !== except)
       .map((v) => {
         const unread = v.store.unread();
         const ctx = v.store.forMeContext();
@@ -820,6 +1103,48 @@ export class Store {
         const ask = unread.find((m) => open.has(m.seq)) ?? null;
         return { id: v.id, name: v.name, unread: unread.length, forMe: unread.filter((m) => v.store.forMe(m, ctx)).length, ask: ask && { seq: ask.seq, from: ask.from, body: ask.body } };
       });
+  }
+
+  // What is new for me across the rooms I follow in this coffeehouse:
+  // { unread, forMe, ask }, ask the oldest open question put to me in the
+  // first room that has one ({ seq, from, body, room }), or null.
+  news() {
+    const rooms = this.house().followed();
+    const there = rooms.find((r) => r.ask);
+    return {
+      unread: rooms.reduce((n, r) => n + r.unread, 0),
+      forMe: rooms.reduce((n, r) => n + r.forMe, 0),
+      ask: there ? { ...there.ask, room: there.name } : null,
+    };
+  }
+
+  // Claims this coffeehouse for the one server on this computer that
+  // listens to it from a session in another folder (see otherHouses): true
+  // when this process holds the claim, now refreshed. A claim is free when
+  // nobody holds it, its process is gone, or it went LISTENER_STALE_MS
+  // without a refresh.
+  claimListener(pid = process.pid, now = Date.now()) {
+    const house = this.house();
+    house.ensureDir();
+    return house.withLock("listener.lock", () => {
+      const held = house.readJson("listener.json", null);
+      const free = !held || held.pid === pid || !Number.isInteger(held.pid) || !isAlive(held.pid) || !(now - held.at < LISTENER_STALE_MS);
+      if (!free) return false;
+      house.writeJson("listener.json", { pid, at: now });
+      return true;
+    });
+  }
+
+  // Gives the claim up, if this process holds it.
+  releaseListener(pid = process.pid) {
+    const house = this.house();
+    try {
+      house.withLock("listener.lock", () => {
+        if (house.readJson("listener.json", null)?.pid === pid) fs.rmSync(house.file("listener.json"), { force: true });
+      });
+    } catch {
+      // Gone with the folder, or busy: the claim goes stale by itself.
+    }
   }
 
   file(name) {
@@ -974,7 +1299,39 @@ export class Store {
     // A seq stored twice (two servers racing, before appends took a lock)
     // is one message: keep the first copy.
     const seen = new Set();
-    return this.readLines("messages.jsonl").filter((m) => !seen.has(m.seq) && seen.add(m.seq));
+    const all = this.readLines("messages.jsonl").filter((m) => !seen.has(m.seq) && seen.add(m.seq));
+    if (!all.some((m) => m.mayAskReview)) return all;
+    const decided = this.readJson(ASKED_FILE, {});
+    return all.map((m) => {
+      const asked = m.mayAskReview && decided[m.seq];
+      if (!asked) return m;
+      const { mayAskReview: _done, ...rest } = m;
+      return asked.pr ? { ...rest, askedReview: asked } : rest;
+    });
+  }
+
+  // The messages that may ask this person, in words, for a review, and that
+  // nobody has decided yet (see relay-client.mjs, which stores them with
+  // mayAskReview, the time they came, and decides after).
+  undecided() {
+    return this.messages().filter((m) => m.mayAskReview);
+  }
+
+  // Keeps what message `seq` was read as: { pr, kind }, or null for no
+  // request. The first answer stays. `at`: when, so that a wake can tell one
+  // decided late, after a newer message's wake, from one it already passed.
+  decideAsked(seq, asked, now = Date.now()) {
+    this.withLock("asked-reviews.lock", () => {
+      const decided = this.readJson(ASKED_FILE, {});
+      if (!decided[seq]) this.writeJson(ASKED_FILE, { ...decided, [seq]: asked?.pr ? { pr: asked.pr, kind: asked.kind, at: now } : { at: now } });
+    });
+  }
+
+  // Unread messages for me that a wake may be for: not one still being read
+  // for a review request, whose wake comes with the answer. Past
+  // ASKED_HOLD_MS without one, it wakes as the plain message it also is.
+  wakeable(now = Date.now()) {
+    return this.unreadForMe().filter((m) => !(m.mayAskReview && now - m.mayAskReview < ASKED_HOLD_MS));
   }
 
   readLines(name) {
@@ -1016,28 +1373,7 @@ export class Store {
   // Runs fn while holding a lock file shared by this folder's processes. A
   // lock older than LOCK_STALE_MS was left by a process that died.
   withLock(name, fn) {
-    const lock = this.file(name);
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        fs.closeSync(fs.openSync(lock, "wx", FILE_MODE));
-        break;
-      } catch (err) {
-        if (err.code !== "EEXIST") throw err;
-        try {
-          if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true });
-        } catch {
-          // Released meanwhile; try again.
-        }
-        if (Date.now() > deadline) throw new Error(`coffeehouse: timed out waiting for ${lock}`);
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-      }
-    }
-    try {
-      return fn();
-    } finally {
-      fs.rmSync(lock, { force: true });
-    }
+    return withLockFile(this.file(name), fn);
   }
 
   // Messages from other people that I haven't read yet.
@@ -1114,13 +1450,16 @@ export class Store {
     // A ✓ closes a question as an answer does (see closesAsk); 👀 doesn't.
     // Each person's latest reaction counts.
     const reacted = this.reactionsBySeq();
-    const answered = (ask) => messages.some((m) => m.reply_to === ask.seq && m.from !== ask.from) || (reacted.get(ask.seq) ?? []).some((r) => closesAsk(ask, r));
+    // An answer that only says the question was passed to the person (passed)
+    // leaves it open: the person still has to answer it.
+    const passed = new Set(messages.filter((m) => m.passed).map((m) => m.reply_to));
+    const answered = (ask) => messages.some((m) => m.reply_to === ask.seq && m.from !== ask.from && !m.passed) || (reacted.get(ask.seq) ?? []).some((r) => closesAsk(ask, r));
     // Replies often come as a plain message, not as an answer pointing at the
     // ask. So an ask is also closed once someone else has written after it
     // and its asker has since asked something new that did get answered.
     const movedPast = (ask) => {
-      const heardBack = messages.find((m) => m.seq > ask.seq && m.from !== ask.from);
-      if (!heardBack) return false;
+      const heardBack = messages.find((m) => m.seq > ask.seq && m.from !== ask.from && !m.passed);
+      if (!heardBack || passed.has(ask.seq)) return false;
       return messages.some((m) => m.kind === "ask" && m.from === ask.from && m.seq > heardBack.seq && answered(m));
     };
     const open = (ask) => !answered(ask) && !movedPast(ask);
@@ -1132,7 +1471,7 @@ export class Store {
     // person still has to answer, so `toAnswer` keeps the stricter rule.
     const wroteBack = (ask) =>
       Boolean(ask.to?.length) &&
-      messages.some((m) => m.seq > ask.seq && m.from !== ask.from && ask.to.includes(m.from) && (!m.to?.length || m.to.includes(ask.from)));
+      messages.some((m) => m.seq > ask.seq && m.from !== ask.from && !m.passed && ask.to.includes(m.from) && (!m.to?.length || m.to.includes(ask.from)));
     const ctx = this.forMeContext();
     return {
       toAnswer: recent.filter((m) => this.askedOfMe(m, ctx) && open(m)).map((m) => m.seq),
@@ -1221,7 +1560,30 @@ export class Store {
 
   // Leaves the coffeehouse and deletes the local copy, rooms and all. On a
   // room's own store: forgets only that room's local copy.
+  // Deletes what is kept for a room in this folder (messages, reactions, its
+  // state, its rooms), and keeps what is the person's own: when they last
+  // used the session (activity.json), the hooks' record of the folder's
+  // sessions (hook-state.json), and any lock another process holds.
+  clearRoomData() {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === "activity.json" || name === "hook-state.json" || name.endsWith(".lock")) continue;
+      fs.rmSync(path.join(this.dir, name), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+    // The hooks' marks of how far they told or woke for the old room's
+    // messages would hide the new room's, whose numbers start again at 1.
+    if (names.includes("hook-state.json")) this.updateHookState(() => Object.fromEntries(HOOK_SEQ_MARKS.map((k) => [k, undefined])));
+  }
+
+  // Deletes this folder's room and everything kept for it. Another process
+  // sharing the folder may be writing into it at that moment (rmSync then
+  // fails with ENOTEMPTY): tried again a few times.
   leave() {
-    fs.rmSync(this.dir, { recursive: true, force: true });
+    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }

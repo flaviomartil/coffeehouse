@@ -17,6 +17,9 @@ import { encodeInvite } from "../src/invite.mjs";
 import { newKey } from "../src/crypto.mjs";
 import { inviteIn } from "./invite-of.mjs";
 
+// Made-up people, new on every run: kept out of the relay's usage counts.
+process.env.COFFEEHOUSE_NO_COUNT = "1";
+
 const relay = process.argv[2] || "http://localhost:8787";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const serverJs = path.join(here, "../dist/server.mjs");
@@ -39,7 +42,7 @@ async function session(projectDir, { codex = false, relayEnv = relay } = {}) {
       args: [serverJs],
       cwd: projectDir,
       env: codex
-        ? { ...plain, COFFEEHOUSE_HOME: home, COFFEEHOUSE_RELAY_URL: relayEnv }
+        ? { ...plain, COFFEEHOUSE_NO_COUNT: "1", COFFEEHOUSE_HOME: home, COFFEEHOUSE_RELAY_URL: relayEnv }
         : { ...process.env, COFFEEHOUSE_HOME: home, COFFEEHOUSE_PROJECT_DIR: projectDir, COFFEEHOUSE_RELAY_URL: relayEnv, UNPAIR_RELAY_URL: "", COFFEEHOUSE_CLIENT_FEATURES: "commands,wake" },
       stderr: "ignore",
     }),
@@ -69,7 +72,7 @@ const a = await session(dirA);
 const b = await session(dirB);
 
 const tools = (await a.client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["auto_answer", "away", "badge", "feedback", "follow", "hand_over", "hand_over_answer", "history", "inbox", "invite", "invites", "join", "leave", "make_private", "move_room", "react", "remove", "require_sign_in", "review", "room", "rotate", "send", "start", "stats", "status", "verify"]);
+assert.deepEqual(tools, ["auto_answer", "away", "badge", "feedback", "follow", "hand_over", "hand_over_answer", "history", "inbox", "invite", "invites", "join", "leave", "make_private", "mode", "move_room", "react", "remove", "require_sign_in", "review", "room", "rotate", "send", "send_later", "start", "stats", "status", "verify"]);
 
 const started = await a.call("start", { name: "Prathamesh", visibility: "public" });
 const invite = inviteIn(started);
@@ -291,8 +294,8 @@ const claim = (seq) =>
       env: { ...process.env, COFFEEHOUSE_HOME: home, COFFEEHOUSE_PROJECT_DIR: dirB },
     }).toString(),
   );
-assert.deepEqual(claim(afterSecond.latest.seq), { claimed: true }, "the first session claims the wake");
-assert.deepEqual(claim(afterSecond.latest.seq), { claimed: false }, "a second session doesn't wake for the same message");
+assert.deepEqual(claim(afterSecond.latest.seq), { claimed: true, review: false }, "the first session claims the wake");
+assert.deepEqual(claim(afterSecond.latest.seq), { claimed: false, review: false }, "a second session doesn't wake for the same message");
 await bNew.call("inbox");
 await bNew.client.close();
 
@@ -348,6 +351,21 @@ await assert.rejects(x.call("auto_answer", { on: true }), /can't start a turn/);
 await x.call("leave");
 await x.client.close();
 console.log("codex ok: a Codex-style session and Claude Code read each other");
+
+// Only the person can decide: their agent says it is with them, and the
+// question stays open on both sides until their own answer goes.
+const wish = "May I have access to the billing repo?";
+const decideSeq = Number(/Sent as #(\d+)/.exec(await b2.call("send", { kind: "ask", body: wish, to: ["Prathamesh"] }))[1]);
+const openFor = () => [statusOf(dirA).needsYou.some((m) => m.seq === decideSeq), statusOf(dirB).waitingOn.some((w) => w.quote === wish)];
+await wait(800);
+await a.call("send", { kind: "answer", reply_to: decideSeq, body: "I've passed this to Prathamesh.", passed: true });
+await wait(800);
+assert.deepEqual(openFor(), [true, true], "still his to answer, and Shrish still waits");
+assert.match(await b2.call("inbox"), /passed to their user, not answered yet/);
+await a.call("send", { kind: "answer", reply_to: decideSeq, body: "Yes, I've added you." });
+await wait(800);
+assert.deepEqual(openFor(), [false, false], "his own answer closes it");
+console.log("passed ok: a question only the person can decide stays open until they answer");
 
 await a.call("leave");
 assert.match(await a.call("status"), /Not in a room/);

@@ -1,4 +1,4 @@
-import type { Ask, Fresh, Heard, NeedsYou, RoomView, Seat } from '../types'
+import type { Ask, Fresh, Heard, Moves, NeedsYou, OtherHouse, PersonWork, RoomView, Seat, SentForYou } from '../types'
 
 // The room pane's view of the room, apart from the engine so it can be tested
 // alone: who is here, what was said and what needs you. Each person is drawn
@@ -33,13 +33,14 @@ export type Status = {
   // this folder is in, what is new in the others it follows, and all of them.
   room?: string
   elsewhere?: { name: string; unread: number; forMe?: number; needsYou?: number }[]
-  rooms?: { name: string; joined: boolean; here?: boolean; people?: number; by?: string; at?: number }[]
+  // private: only its members see it; keyless: this device has no key for it yet.
+  rooms?: { name: string; joined: boolean; here?: boolean; people?: number; by?: string; at?: number; private?: boolean; keyless?: boolean }[]
   // The room this folder was in when someone archived it (it is in main
   // now), until the pane has said so. Absent from an older script.
   archivedFrom?: string | null
   // Everyone in the room this session is in, me first, and how many members
   // of the coffeehouse aren't in it.
-  members?: { name: string; me?: boolean; state?: string }[]
+  members?: { name: string; me?: boolean; state?: string; colour?: string; initials?: string }[]
   apart?: number
   folder?: string | null
   connected?: boolean
@@ -52,6 +53,11 @@ export type Status = {
   questions?: Ask[]
   later?: Ask[]
   needsYou?: NeedsYou[]
+  moves?: Moves
+  // What went out today without a question first, newest first (auto).
+  // Absent from an older script.
+  sentForYou?: SentForYou[]
+  work?: Record<string, PersonWork>
   needsYouCount?: number
   // What came in since I last pressed Mark all read.
   fresh?: Fresh[]
@@ -83,6 +89,12 @@ export type Status = {
   handOverToYou?: { from?: unknown; at?: unknown } | null
   handOverPending?: { to?: unknown; at?: unknown } | null
   handedOver?: { from?: unknown; to?: unknown; at?: unknown } | null
+  // The person's other coffeehouses, quiet ones too (absent from older
+  // scripts, and when there is none).
+  // `home`: this folder's own, listed while the pane shows another.
+  houses?: { house?: unknown; forMe?: unknown; ask?: { from?: unknown; room?: unknown; quote?: unknown } | null; home?: unknown }[]
+  // The coffeehouse shown, when the pane asked for another one.
+  lookingAt?: unknown
 }
 
 // A name the pane may show from a hand-over: plain only, as check-inbox and
@@ -257,6 +269,19 @@ export function innerRooms(s: Pick<Status, 'room' | 'elsewhere' | 'rooms'>): Inn
   }
 }
 
+// The other coffeehouses as the pane may show them: plain names and counts
+// only, as check-inbox already keeps them. None from an older script.
+export function otherHouses(s: Pick<Status, 'houses'>): OtherHouse[] {
+  const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null)
+  return (Array.isArray(s.houses) ? s.houses : []).flatMap(h => {
+    const name = text(h?.house, 60)
+    if (!name) return []
+    const forMe = typeof h.forMe === 'number' && Number.isFinite(h.forMe) && h.forMe > 0 ? Math.floor(h.forMe) : 0
+    const from = text(h.ask?.from, 40)
+    return [{ name, forMe, ask: from ? { from, room: text(h.ask?.room, 40) ?? 'main', quote: text(h.ask?.quote, 200) ?? '' } : null, ...(h.home === true ? { home: true } : {}) }]
+  })
+}
+
 export function roomView(s: Status): RoomView {
   if (!s.inRoom) return { kind: 'outside' }
   const people = s.people ?? []
@@ -275,7 +300,17 @@ export function roomView(s: Status): RoomView {
     kind: 'room',
     title: named(s.roomName) ?? named(s.folder),
     ...innerRooms(s),
-    members: (s.members ?? []).filter(m => typeof m?.name === 'string').map(m => ({ name: m.name, me: m.me === true, state: (['active', 'idle', 'offline', 'online'] as const).find(k => k === m.state) ?? 'online' })),
+    ...(s.houses?.length ? { houses: otherHouses(s) } : {}),
+    ...(typeof s.lookingAt === 'string' && s.lookingAt.trim() ? { lookingAt: s.lookingAt.trim().slice(0, 60) } : {}),
+    members: (s.members ?? [])
+      .filter(m => typeof m?.name === 'string')
+      .map(m => ({
+        name: m.name,
+        me: m.me === true,
+        state: (['active', 'idle', 'offline', 'online'] as const).find(k => k === m.state) ?? 'online',
+        ...(typeof m.colour === 'string' ? { colour: m.colour } : {}),
+        ...(typeof m.initials === 'string' ? { initials: m.initials } : {}),
+      })),
     apart: typeof s.apart === 'number' && s.apart > 0 ? s.apart : 0,
     connected: s.connected === true,
     here: (s.others ?? []).length,
@@ -291,6 +326,11 @@ export function roomView(s: Status): RoomView {
     freshSeqs: s.freshSeqs ?? (s.fresh ?? []).map(m => m.seq),
     // From a script before Needs you, its questions stand in.
     needsYou: s.needsYou ?? asks.map(a => ({ ...a, kind: 'ask', to: s.name ? [s.name] : [], ago: a.ago ?? '', mine: null, reactions: [] })),
+    // What teammates are good for and doing, by name. Empty from an older
+    // script.
+    work: s.work && typeof s.work === 'object' ? s.work : {},
+    moves: s.moves && Array.isArray(s.moves.yours) ? { yours: s.moves.yours, waiting: s.moves.waiting ?? [], closed: s.moves.closed ?? [], github: s.moves.github === 'on' ? 'on' : 'off' } : null,
+    sentForYou: (Array.isArray(s.sentForYou) ? s.sentForYou : []).filter(m => typeof m?.seq === 'number' && typeof m.body === 'string').map(m => ({ seq: m.seq, to: (m.to ?? []).map(String), body: m.body, ago: String(m.ago ?? '') })),
     needsYouCount: s.needsYouCount ?? s.needsYou?.length ?? Math.max(s.needCount ?? (s.toAnswer ?? 0) - (s.later ?? []).length, asks.length),
     seats: seated.filter(p => p.online).map(p => seat(p, marks)),
     // Every online teammate's seat, those asking me included, for People.
@@ -350,15 +390,30 @@ export function letters(initials: string | undefined): string {
   return (initials ?? '').replace(/[^A-Z0-9?]/g, '').slice(0, 2) || '?'
 }
 
-// A person's badge as a picture, for the desktop app, VS Code and the phone:
-// their initials in a circle of their colour, as big as a line of text.
-export const BADGE_SIZE = 18
-export function badgeSvg(colour: string | undefined, initials: string | undefined): string {
-  const r = BADGE_SIZE / 2
+// A colour mixed toward white by `amount` (0 to 1), as a hex colour.
+export function lighter(hex: string, amount: number): string {
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${BADGE_SIZE} ${BADGE_SIZE}" width="${BADGE_SIZE}" height="${BADGE_SIZE}">` +
-    `<circle cx="${r}" cy="${r}" r="${r}" fill="${badgeColour(colour)}"/>` +
-    `<text x="${r}" y="${r}" dy=".35em" text-anchor="middle" font-size="7.5" font-weight="600" font-family="system-ui,sans-serif" fill="${ON_BADGE}">${letters(initials)}</text></svg>`
+    '#' +
+    [1, 3, 5]
+      .map(i => Math.round(parseInt(hex.slice(i, i + 2), 16) + (255 - parseInt(hex.slice(i, i + 2), 16)) * amount))
+      .map(n => n.toString(16).padStart(2, '0'))
+      .join('')
+  )
+}
+
+// A person's badge as a picture, for the desktop app, VS Code and the phone:
+// their initials in a circle, a little bigger than a line of text. Tinted,
+// not solid: a soft wash of their colour behind, and their colour, a little
+// lighter, on the letters. Calmer than a block of colour, and still tells
+// people apart. The same everywhere in the pane, at the size it's drawn.
+export const BADGE_SIZE = 20
+export function badgeSvg(colour: string | undefined, initials: string | undefined, size = BADGE_SIZE): string {
+  const r = size / 2
+  const fill = badgeColour(colour)
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">` +
+    `<circle cx="${r}" cy="${r}" r="${r}" fill="${fill}" fill-opacity=".22"/>` +
+    `<text x="${r}" y="${r}" dy=".35em" text-anchor="middle" font-size="${+(size * 0.42).toFixed(1)}" font-weight="600" font-family="system-ui,sans-serif" letter-spacing=".2" fill="${lighter(fill, 0.5)}">${letters(initials)}</text></svg>`
   )
 }
 
