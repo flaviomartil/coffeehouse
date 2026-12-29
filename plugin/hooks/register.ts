@@ -3,9 +3,11 @@ import type { On, Register } from 'claude-code'
 import { headlineHooks, headlineStartHooks, inWokenTurn } from './statusline'
 import { roomHooks } from './room'
 import { houseHooks } from './house'
-import { LATER_REASON, LATER_TOOL, MODE_REASON, MODE_TOOL, OWN_DENY, ASK_DECISION, ASK_SECRET, LATER_NUMBER, LOOKS_SECRET, PERSON_ONLY, askedForLater, askedForMode, laterTopic, namesPeople, PEOPLE_AND_MODE_REASON, PEOPLE_REASON, looksSecret, opensUp, takeAsk, takeGrant } from './one-yes'
-import { NOBODY_TYPED, NOBODY_TYPED_REACT, NOT_SEEN, REACT_DENIED, REACT_NOT_PROPOSED, REACT_TOOL, SEND_DENIED, SEND_TOOL, forgetSaid, proposedReaction, seenByPerson, sentByPerson, takePress } from './one-yes'
+import { LATER_REASON, LATER_TOOL, MODE_REASON, MODE_TOOL, OWN_DENY, ASK_DECISION, ASK_SECRET, LATER_NUMBER, LOOKS_SECRET, PERSON_ONLY, askedForLater, askedForMode, laterTopic, namesPeople, actsPeople, ACT_ALONE, ACT_REASON, PEOPLE_AND_MODE_REASON, PEOPLE_REASON, looksSecret, opensUp, takeAsk, takeGrant } from './one-yes'
+import { NOBODY_TYPED, NOBODY_TYPED_REACT, NOT_SEEN, REACT_DENIED, REACT_NOT_PROPOSED, REACT_TOOL, SEND_DENIED, SEND_TOOL, forgetSaid, proposedReaction, seenByPerson, sentByPerson, takeHere, takePress } from './one-yes'
+import { MESSAGE_DENIED, MESSAGE_TOOL, messageInput } from './links'
 import { prTimeHooks } from './pr-time'
+import { shareArtifactHooks } from './share-artifacts'
 import { SECOND_ROOM_REASON, START_DENIED, START_TOOL, SUBAGENT_SECOND_ROOM, wantsSecondRoom } from './second-room'
 import { ACCEPT_REASON, CANCEL_REASON, DECLINE_REASON, HAND_OVER_ANSWER_TOOL, HAND_OVER_DENIED, HAND_OVER_TOOL, OFFER_REASON, SUBAGENT_HAND_OVER, isAccept, isCancel, takeHandOverPress } from './hand-over'
 
@@ -15,13 +17,15 @@ export type Hooks = (on: On) => void
 // own hooks, its start included, so each file passes $ only to its own
 // functions (the plugin directory refuses $ passed to another file's).
 // The headline starts first, then the room. One yes (one-yes.ts) and the time
-// to a first pull request (pr-time.ts) have no start.
+// to a first pull request (pr-time.ts) have no start, nor does copying what a
+// shared session publishes (share-artifacts.ts).
 export const register: Register = on => {
   headlineHooks(on)
   roomHooks(on)
   houseHooks(on)
   headlineStartHooks(on)
   prTimeHooks(on)
+  shareArtifactHooks(on)
   forgetSaid()
 
   // One permission hook, since a module may register tool.check only once
@@ -59,6 +63,19 @@ export const register: Register = on => {
       return { decision: 'ask', reason: ASK_SECRET }
     }
     if ((SEND_TOOL.test(e.tool) || LATER_TOOL.test(e.tool)) && e.agentId === undefined && takeGrant(e.input)) return next(e)
+    // A message to a shared session they visit, by the same rule: the check on
+    // the call (statusline.ts) leaves a pass for one that goes, and what looks
+    // like a key is asked about whatever they chose.
+    if (MESSAGE_TOOL.test(e.tool)) {
+      if (inWokenTurn() || !sentByPerson(e.agentId)) return { decision: 'deny', reason: NOBODY_TYPED }
+      const input = messageInput(e.input)
+      const secret = looksSecret({ body: input.message })
+      if (takeGrant(input) && !secret) return next(e)
+      const own = await $.tool.check({ tool: e.tool, input: e.input }).catch(() => null)
+      if (own?.decision !== 'allow' && own?.decision !== 'ask') return { decision: 'deny', reason: MESSAGE_DENIED }
+      if (secret) return { decision: 'ask', reason: ASK_SECRET }
+      return { decision: 'ask', reason: NOT_SEEN }
+    }
     // A yes given ahead, and the mode: the person's own words in a turn they
     // typed, or Claude Code's prompt. Going to manual, or reading the mode,
     // gives nothing away. All of it goes on to their settings.
@@ -75,6 +92,11 @@ export const register: Register = on => {
       if (askedForMode(e.input)) return next(e)
       const own = await $.tool.check({ tool: e.tool, input: e.input }).catch(() => null)
       if (own?.decision !== 'allow' && own?.decision !== 'ask') return { decision: 'deny', reason: OWN_DENY }
+      // Letting people have tools run for them: its own question, alone.
+      if (actsPeople(e.input) !== null) {
+        if (opensUp({ ...(e.input as object), act_for: undefined })) return { decision: 'deny', reason: ACT_ALONE }
+        return { decision: 'ask', reason: ACT_REASON }
+      }
       if (namesPeople(e.input) === null) return { decision: 'ask', reason: MODE_REASON }
       // Naming people, alone or with a change that opens up for everyone.
       if (opensUp({ ...(e.input as object), answer_for: undefined })) return { decision: 'ask', reason: PEOPLE_AND_MODE_REASON }
@@ -84,7 +106,8 @@ export const register: Register = on => {
       if (inWokenTurn()) return next(e)
       if (!sentByPerson(e.agentId)) return { decision: 'deny', reason: NOBODY_TYPED }
       const decision = takeAsk(e.input)
-      if (!decision && seenByPerson(e.input)) return next(e)
+      const here = takeHere(e.input)
+      if (!decision && seenByPerson(e.input, here)) return next(e)
       const mine = await $.tool.check({ tool: e.tool, input: e.input }).catch(() => null)
       if (mine?.decision !== 'allow' && mine?.decision !== 'ask') return { decision: 'deny', reason: SEND_DENIED }
       if (decision) return { decision: 'ask', reason: ASK_DECISION }

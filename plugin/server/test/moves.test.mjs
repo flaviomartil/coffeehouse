@@ -28,9 +28,28 @@ test("an ask to me is my move until I reply, and mine waits on them", () => {
   // Each carries its message, so a pane whose history lost it can open it.
   assert.equal(m.yours[0].body, "Which relay do we deploy first?");
   // My reply is the latest move on Prats's ask; Rushabh's reply on mine.
-  m = moves([ask, mine, msg("Sam", ["Prats"], "Staging first.", { kind: "answer", reply_to: ask.seq }), msg("Rushabh", ["Sam"], "Works for me.", { kind: "answer", reply_to: mine.seq })]);
-  assert.deepEqual(m.yours, []);
+  // Rushabh's answer to mine is then mine to read.
+  const works = msg("Rushabh", ["Sam"], "Works for me.", { kind: "answer", reply_to: mine.seq });
+  m = moves([ask, mine, msg("Sam", ["Prats"], "Staging first.", { kind: "answer", reply_to: ask.seq }), works]);
+  assert.deepEqual(m.yours.map((x) => [x.who, x.kind, x.line, x.seq]), [["Rushabh", "answered", "Works for me.", works.seq]]);
   assert.deepEqual(m.waiting, []);
+  // Until I reply to it or mark it done.
+  assert.deepEqual(moves([mine, works, msg("Sam", ["Rushabh"], "Thanks!", { kind: "tell", reply_to: works.seq })]).yours, []);
+  assert.deepEqual(moves([mine, works], { done: new Set([works.seq]) }).yours, []);
+});
+
+test("a message to me that isn't a question is mine until I reply", () => {
+  const note = msg("Prats", ["Sam"], "Deployed the relay to staging.", { kind: "tell" });
+  assert.deepEqual(moves([note]).yours.map((x) => [x.who, x.kind, x.line]), [["Prats", "note", "Deployed the relay to staging."]]);
+  assert.deepEqual(moves([note, msg("Sam", ["Prats"], "Nice.", { kind: "tell", reply_to: note.seq })]).yours, []);
+  assert.deepEqual(moves([note], { done: new Set([note.seq]) }).yours, []);
+  // Not one only saying it was passed to me. One to the whole room is
+  // listed as the room's, not as one to me.
+  assert.deepEqual(moves([msg("Prats", ["Sam"], "Passed it on.", { kind: "tell", passed: true })]).yours, []);
+  assert.deepEqual(moves([msg("Prats", [], "Lunch?", { kind: "tell" })]).yours.map((x) => [x.who, x.kind, x.toRoom, x.line]), [["Prats", "note", true, "Lunch?"]]);
+  // A follow-up on a question to me stays one item.
+  const ask = msg("Prats", ["Sam"], "Which relay first?");
+  assert.equal(moves([ask, msg("Prats", ["Sam"], "Any thoughts?", { kind: "tell", reply_to: ask.seq })]).yours.length, 1);
 });
 
 test("an ask leaves when I mark it done, and after seven days", () => {
@@ -39,8 +58,48 @@ test("an ask leaves when I mark it done, and after seven days", () => {
   // Someone it was asked of marking it done closes it too.
   assert.equal(moves([ask], { doneBy: new Map([[ask.seq, ["Sam"]]]) }).yours.length, 0);
   assert.equal(moves([{ ...ask, ts: NOW - 8 * DAY }]).yours.length, 0);
-  // An ask to the whole room isn't anyone's move.
-  assert.equal(moves([msg("Prats", [], "Anyone free?")]).yours.length, 0);
+  // An ask to the whole room isn't a question put to me: For you lists it
+  // as the room's.
+  assert.deepEqual(moves([msg("Prats", [], "Anyone free?")]).yours.map((x) => [x.kind, x.toRoom, x.asks]), [["note", true, true]]);
+});
+
+test("a message to the whole room is everyone else's to read for a day, and a reply to it isn't", () => {
+  const note = msg("Prats", [], "hey guys, what's happening", { kind: "tell" });
+  const row = moves([note]).yours;
+  assert.deepEqual(row.map((x) => [x.who, x.kind, x.toRoom, x.line, x.seq]), [["Prats", "note", true, "hey guys, what's happening", note.seq]]);
+  assert.equal("asks" in row[0], false);
+  // `to` left out is the whole room too, and a link to a pull request doesn't hide it.
+  assert.equal(moves([msg("Prats", null, `PR is up: ${REPO}/12`, { kind: "tell" })]).yours[0].toRoom, true);
+  // Not my own, and not for whoever wrote it.
+  assert.deepEqual(moves([msg("Sam", [], "Morning all.", { kind: "tell" })]).yours, []);
+  // A reply in someone else's thread isn't a row: only what starts something.
+  const reply = msg("Rushabh", [], "Not much.", { kind: "tell", reply_to: note.seq });
+  assert.deepEqual(moves([note, reply]).yours.map((x) => x.seq), [note.seq]);
+  // Until I reply to it, mark it done, or a day passes.
+  assert.deepEqual(moves([note, msg("Sam", [], "Shipping the pane.", { kind: "tell", reply_to: note.seq })]).yours, []);
+  assert.deepEqual(moves([note], { done: new Set([note.seq]) }).yours, []);
+  // Cleared from For you on this machine (the pane's Done on its row):
+  // gone for me, and nothing about it was sent.
+  assert.deepEqual(moves([note], { cleared: new Set([note.seq]) }).yours, []);
+  assert.equal(moves([note], { cleared: new Set([note.seq + 1]) }).yours.length, 1);
+  assert.equal(moves([{ ...note, ts: NOW - 23 * HOUR }]).yours.length, 1);
+  assert.deepEqual(moves([{ ...note, ts: NOW - 25 * HOUR }]).yours, []);
+  // What its sender says back to my reply is a row of its own: folded into
+  // the room message's, it went with the row I had already answered.
+  const mine = msg("Sam", [], "Shipping the pane.", { kind: "tell", reply_to: note.seq });
+  const back = msg("Prats", [], "Nice, when?", { kind: "tell", reply_to: mine.seq });
+  assert.deepEqual(moves([note, mine, back]).yours.map((x) => [x.who, x.line, x.toRoom]), [["Prats", "Nice, when?", undefined]]);
+  // A question to the room says so, and leaves once anyone answers it or
+  // someone other than its asker marks it done.
+  const ask = msg("Prats", [], "Where should signups go?");
+  assert.deepEqual(moves([ask]).yours.map((x) => [x.kind, x.toRoom, x.asks]), [["note", true, true]]);
+  assert.deepEqual(moves([ask, msg("Rushabh", [], "The waitlist table.", { kind: "answer", reply_to: ask.seq })]).yours, []);
+  assert.deepEqual(moves([ask], { doneBy: new Map([[ask.seq, ["Rushabh"]]]) }).yours, []);
+  assert.equal(moves([ask], { doneBy: new Map([[ask.seq, ["Prats"]]]) }).yours.length, 1);
+  assert.deepEqual(moves([ask], { cleared: new Set([ask.seq]) }).yours, []);
+  // Never a question waiting on me by name, and nothing I wait on.
+  assert.equal(moves([ask, note]).yours.some((x) => x.kind === "answer"), false);
+  assert.deepEqual(moves([ask, note]).waiting, []);
 });
 
 test("a bare #N is a room message, and PR N is a pull request in the room's repo", () => {
@@ -124,4 +183,92 @@ test("a review asked for in words is mine to review, a reply to me that names no
   assert.deepEqual(m.yours.map((x) => [x.who, x.kind, x.pr.url]), [["Rushabh", "review", `${REPO}/162`]]);
   // Asked of someone else, it isn't mine.
   assert.deepEqual(moves([{ ...look, to: ["Prats"] }]).yours, []);
+});
+
+test("a reply to me says whose message it answers, so the pane can say so in any room", () => {
+  const first = msg("Rushabh", null, "This room is a trial.", { kind: "tell" });
+  const reply = msg("Prats", ["Sam"], "Did the nudge happen?", { kind: "tell", reply_to: first.seq });
+  const plain = msg("Prats", ["Sam"], "Hey Sam, a quick test.", { kind: "tell" });
+  const m = moves([first, reply, plain]);
+  const bySeq = new Map(m.yours.map((x) => [x.seq, x]));
+  assert.equal(bySeq.get(reply.seq).repliedTo, "Rushabh");
+  assert.equal("repliedTo" in bySeq.get(plain.seq), false);
+});
+
+test("any reply in a thread I started is mine to read, one row a person, until I reply", () => {
+  const mine = msg("Sam", null, "Shipping the new pane today.", { kind: "tell" });
+  const prats = msg("Prats", null, "Nice, I'll try it.", { kind: "tell", reply_to: mine.seq });
+  const rushabh = msg("Rushabh", null, "Does it need the new relay?", { kind: "tell", reply_to: prats.seq });
+  const again = msg("Rushabh", null, "Also, which room?", { kind: "tell", reply_to: mine.seq });
+  let m = moves([mine, prats, rushabh, again]);
+  const rows = m.yours.map((x) => [x.who, x.kind, x.line, x.repliedTo]);
+  // Newest first, as For you lists them.
+  assert.deepEqual(rows, [["Rushabh", "note", "Also, which room?", "Sam"], ["Prats", "note", "Nice, I'll try it.", "Sam"]]);
+  assert.equal(m.yours[0].times, 2);
+  // Someone else's thread isn't mine: only the message that started it,
+  // as one to the whole room.
+  const theirs = msg("Prats", null, "New build is up.", { kind: "tell" });
+  assert.deepEqual(moves([theirs, msg("Rushabh", null, "Thanks.", { kind: "tell", reply_to: theirs.seq })]).yours.map((x) => [x.who, x.line, x.toRoom]), [["Prats", "New build is up.", true]]);
+  // Writing in the thread after them clears their rows.
+  m = moves([mine, prats, rushabh, again, msg("Sam", null, "No, and here.", { kind: "tell", reply_to: again.seq })]);
+  assert.deepEqual(m.yours, []);
+});
+
+test("a thread I wrote in or was mentioned in is mine too, from then on", () => {
+  const root = msg("Prats", null, "New build is up.", { kind: "tell" });
+  const before = msg("Rushabh", null, "Thanks.", { kind: "tell", reply_to: root.seq });
+  const named = msg("Rushabh", null, "@sam can you try it?", { kind: "tell", reply_to: root.seq });
+  const after = msg("Prats", null, "It's on staging.", { kind: "tell", reply_to: named.seq });
+  // Mentioned: the mention and what came after, not what came before.
+  assert.deepEqual(moves([root, before, named, after]).yours.map((x) => [x.who, x.line]).sort(), [["Prats", "It's on staging."], ["Rushabh", "@sam can you try it?"]]);
+  // Wrote in it: replies after mine come to me.
+  const t2 = msg("Prats", null, "Release is out.", { kind: "tell" });
+  const me2 = msg("Sam", null, "Nice.", { kind: "tell", reply_to: t2.seq });
+  const r2 = msg("Rushabh", null, "Docs too?", { kind: "tell", reply_to: t2.seq });
+  assert.deepEqual(moves([t2, me2, r2]).yours.map((x) => [x.who, x.line]), [["Rushabh", "Docs too?"]]);
+});
+
+test("Done on any message of a thread clears the thread from For you, but not a question to me", () => {
+  const mine = msg("Sam", null, "Shipping the pane today.", { kind: "tell" });
+  const prats = msg("Prats", null, "Nice.", { kind: "tell", reply_to: mine.seq });
+  const rushabh = msg("Rushabh", null, "Which room?", { kind: "tell", reply_to: mine.seq });
+  const ask = msg("Rushabh", ["Sam"], "Can you check staging?", { kind: "ask", reply_to: mine.seq });
+  const all = [mine, prats, rushabh, ask];
+  assert.equal(moves(all).yours.length, 3);
+  // Done on Prats's reply: both reply rows go; Rushabh's question to me stays.
+  const m = moves(all, { done: new Set([prats.seq]) });
+  assert.deepEqual(m.yours.map((x) => [x.who, x.kind]), [["Rushabh", "answer"]]);
+});
+
+test("a reply in For you carries its thread's first message, so the pane replies to the thread", () => {
+  const first = msg("Sam", null, "Shipping the pane today.", { kind: "tell" });
+  const a = msg("Prats", null, "Nice.", { kind: "tell", reply_to: first.seq });
+  const b = msg("Rushabh", null, "Which room?", { kind: "tell", reply_to: a.seq });
+  const m = moves([first, a, b]);
+  const row = m.yours.find((x) => x.who === "Rushabh");
+  assert.deepEqual(row.thread, { seq: first.seq, from: "Sam", kind: "tell" });
+  // A message that starts something carries none.
+  const plain = msg("Prats", ["Sam"], "Hello.", { kind: "tell" });
+  assert.equal("thread" in moves([plain]).yours[0], false);
+});
+
+test("an @mention by the full name makes a thread mine, as the room's own check does", () => {
+  const root = msg("Prats", null, "New build is up.", { kind: "tell" });
+  const named = msg("Rushabh", null, "@Karthik Ravi can you try it?", { kind: "tell", reply_to: root.seq });
+  const m = movesOf({ messages: [root, named], me: "Karthik Ravi", now: NOW, names: ["Karthik Ravi", "Rushabh", "Prats"] });
+  assert.deepEqual(m.yours.map((x) => x.who), ["Rushabh"]);
+});
+
+test("a review's item that opens my own message carries what Clear keeps, and a newer review is another", () => {
+  const mine = msg("Sam", ["Rushabh"], `Please merge ${REPO}/41`);
+  const key = "github.com/acme/app#41";
+  const at = (h) => new Date(mine.ts + h * HOUR).toISOString();
+  const reviewed = (...reviews) => moves([mine], { prs: { [key]: pr({ author: "sam-gh", reviews }) } }).yours[0];
+  const first = reviewed({ login: "rushabh-gh", state: "APPROVED", at: at(1) });
+  assert.deepEqual([first.seq, first.from], [mine.seq, "Sam"]);
+  assert.equal(typeof first.clear, "string");
+  const again = reviewed({ login: "rushabh-gh", state: "APPROVED", at: at(1) }, { login: "rushabh-gh", state: "CHANGES_REQUESTED", at: at(1.5) });
+  assert.notEqual(again.clear, first.clear);
+  // One that opens a teammate's message has their message to mark done.
+  assert.equal("clear" in moves([msg("Prats", ["Sam"], "Which relay first?")]).yours[0], false);
 });

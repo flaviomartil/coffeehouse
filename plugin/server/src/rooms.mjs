@@ -18,7 +18,7 @@ import path from "node:path";
 import { REPO_ROOM_FILES, cleanLabel, codeForRepo, decodeInvite, encodeInvite, githubRemoteRepo, parseCode, publishedCode, repoInvite } from "./invite.mjs";
 import { originUrl } from "./repo.mjs";
 import { sameRelay } from "./store.mjs";
-import { autoJoinNote, isPlainName, isSpareFolder, membershipElsewhere, settings } from "./store.mjs";
+import { autoJoinNote, isPlainName, isSpareFolder, keptName, membershipElsewhere, settings } from "./store.mjs";
 
 // Whether a session in this folder joins the room its repo publishes
 // (.coffeehouse.json) by itself, and as whom. A repo that commits its room
@@ -47,7 +47,7 @@ export function autoJoinPlan({ home, projectDir }) {
   const note = autoJoinNote(home, projectDir);
   if (note?.state === "left" || note?.state === "failed") return null;
   const mine = membershipElsewhere(home, published.relayUrl, published.room);
-  const name = mine?.name ?? lastName(home);
+  const name = mine?.name ?? usualName(home);
   if (!isPlainName(name)) return null;
   return { published, name, member: mine?.name === name ? mine.member : null };
 }
@@ -58,7 +58,10 @@ const MAX_FOLDERS = 400;
 const HEAD_BYTES = 64 * 1024;
 
 export function roomsHere({ home, here, env = process.env, userHome = os.homedir() }) {
-  const joined = joinedRooms(home, userHome);
+  // A shared session's room is in a folder of Coffeehouse's own, and the pane
+  // lists it apart.
+  const own = ["shares", "visits"].map((d) => path.join(home, d) + path.sep);
+  const joined = joinedRooms(home, userHome).filter((r) => !own.some((d) => r.path.startsWith(d)));
   const inRoom = new Set(joined.map((r) => r.key));
   const hereRoom = isSpareFolder(here) ? null : publishedNear(here, userHome);
   const open = new Map();
@@ -80,9 +83,12 @@ export function roomsHere({ home, here, env = process.env, userHome = os.homedir
       ...place(here, userHome),
       noFolder: isSpareFolder(here),
       repo: repoRoot(here, userHome) !== null,
+      // The label above is its GitHub repo's name, not its folder's: the
+      // start screen says so under the coffeehouse's name.
+      github: cleanLabel(githubRemoteRepo(originUrl(here))?.split("/").at(-1) ?? "") !== "",
       published: hereRoom !== null,
     },
-    name: lastName(home),
+    name: usualName(home),
     joined: joined.map(({ key, ...room }) => room),
     open: [...open.values()],
   };
@@ -130,6 +136,19 @@ export function publishRoom(store, userHome = os.homedir()) {
   // Shared by the person: the server lists it under the repo on the relay too.
   store.saveRoom({ ...room, repoShare: true });
   return { ok: true, file: REPO_ROOM_FILES[0], folder };
+}
+
+// The person said no to the default listing (the pane's Take it off the
+// list): the room is marked as not to be listed, and the server takes its
+// ask-only listings off the relay (see registerIfShared). A listing with the
+// room's invite, which the person chose, is left to Share with the repo's
+// own undoing (removing .coffeehouse.json).
+export function unlistRoom(store) {
+  const room = store.room();
+  if (!room) return { ok: false, why: "this folder isn't in a room" };
+  if (room.repoShare === true) return { ok: false, why: "it's shared with the repo, so it stays listed" };
+  store.saveRoom({ ...room, repoShare: false });
+  return { ok: true };
 }
 
 // What a repo file holds for this room: its id and code, the same code a
@@ -358,7 +377,13 @@ function joinedRooms(home, userHome) {
 }
 
 // The name this person last joined or started a room with.
-function lastName(home) {
+// The name the person goes by here: the one kept on this computer (see
+// keptName), else the one in the room file changed last.
+export function usualName(home) {
+  return keptName(home) ?? lastName(home);
+}
+
+export function lastName(home) {
   const named = roomFiles(home).filter(({ room }) => isPlainName(room.name));
   named.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return named[0]?.room.name ?? null;

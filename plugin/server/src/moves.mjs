@@ -18,6 +18,9 @@ const DAY = 24 * 60 * 60 * 1000;
 export const PR_DAYS = 14;
 // How long an ask without one, addressed to the person by name, stays.
 export const ASK_DAYS = 7;
+// A message to the whole room stays in For you this long: it is everyone's
+// to read, and nobody's to answer.
+export const ROOM_DAYS = 1;
 
 // A pull request's page on a host: github.com or a GitHub Enterprise host.
 const LINK = /https?:\/\/([A-Za-z0-9.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b/;
@@ -113,11 +116,13 @@ const isBot = (r) => r?.bot === true || /\[bot\]$/i.test(r?.login ?? "");
 //   prs: pull request state by ref key (pr-state.mjs), or {} when unread
 //   done: message numbers the person marked ✓ Done
 //   doneBy: Map of message number to who marked it ✓ (any member)
+//   cleared: Set of message numbers of messages to the whole room that I
+//     cleared from For you on this machine (nothing was sent)
 //   drafts: Map of message number to a reply Claude drafted
 //   names, signedIn: for logins (nameOfLogin)
 //   hosts: GitHub hosts the person is signed in to
 // Returns { yours, waiting, closed }, newest move first in each.
-export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set(), doneBy = new Map(), drafts = new Map(), names = [], signedIn = {}, hosts = ["github.com"], now = Date.now() }) {
+export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set(), doneBy = new Map(), cleared = new Set(), drafts = new Map(), names = [], signedIn = {}, hosts = ["github.com"], now = Date.now() }) {
   // A review asked for in words counts as the review it was read as when it
   // arrived (reviewOf in review.mjs), a reply that names nobody included.
   const live = messages
@@ -143,18 +148,31 @@ export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set
     const ref = prRefOf(m, { repo, hosts });
     const toMe = named(m).includes(me);
     const fromMe = m.from === me;
+    // A message to the whole room: it names nobody and starts its own
+    // thread (a reply is its thread's business). Everyone else's to read,
+    // whatever it links to.
+    const toRoom = !fromMe && !named(m).length && !m.reply_to && !m.passed;
     if (ref) {
       const pr = prs[ref.key];
       const theirsToMe = !fromMe && toMe && (asksReview(m) || (pr && mineLogin(pr.author)) || m.kind === "ask");
       const mineAbout = fromMe && (asksReview(m) || m.kind === "ask");
       if (theirsToMe) add(ref.key, m.from, m, ref);
-      else if (mineAbout) for (const who of named(m).length ? named(m) : ["@room"]) if (who !== me) add(ref.key, who, m, ref);
+      else if (mineAbout) {
+        for (const who of named(m).length ? named(m) : ["@room"]) if (who !== me) add(ref.key, who, m, ref);
+      } else if (toRoom) add(`room:${m.seq}`, m.from, m, null);
       continue;
     }
     // No pull request: an ask is its own subject; an answer to it is a move
     // on it.
     if (m.kind === "ask" && !fromMe && toMe) add(`seq:${m.seq}`, m.from, m, null);
-    else if (m.kind === "ask" && fromMe && named(m).length) for (const who of named(m)) if (who !== me) add(`seq:${m.seq}`, who, m, null);
+    else if (m.kind === "ask" && fromMe && named(m).length) {
+      for (const who of named(m)) if (who !== me) add(`seq:${m.seq}`, who, m, null);
+    }
+    // Any other message addressed to me is mine to read and maybe answer,
+    // unless it replies to a question (it is a move on that one) or only
+    // says it was passed to me.
+    else if (m.kind !== "ask" && !fromMe && toMe && !m.passed && bySeq.get(m.reply_to)?.kind !== "ask") add(`seq:${m.seq}`, m.from, m, null);
+    else if (toRoom) add(`room:${m.seq}`, m.from, m, null);
   }
   // Replies count as moves on the item of the message they answer. One that
   // only says it was passed to the person isn't a move: it is still theirs.
@@ -164,9 +182,52 @@ export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set
     if (!to) continue;
     for (const it of items.values()) {
       if (!it.msgs.includes(to) || it.msgs.includes(m)) continue;
+      // A message to the whole room takes only my own replies (it is read
+      // once I've written in it). What its sender says back to me stays out,
+      // so it gets a row of its own below, as any reply in my thread does:
+      // folded in here it went with the row I had already answered.
+      if (it.subject.startsWith("room:")) {
+        if (m.from === me) it.msgs.push(m);
+        continue;
+      }
       if (m.from === me || m.from === it.other) it.msgs.push(m);
     }
   }
+
+  // A reply in a thread I'm part of is mine to read too, whoever it names,
+  // unless it already counts above. Part of it: I started it, wrote in it,
+  // or was named or @mentioned in it, at or before that reply. One item a
+  // person a thread, so three replies from Rushabh are one row.
+  const rootOf = (m) => {
+    const seen = new Set();
+    let at = m;
+    while (at.reply_to && bySeq.has(at.reply_to) && !seen.has(at.seq)) (seen.add(at.seq), (at = bySeq.get(at.reply_to)));
+    return at;
+  };
+  const counted = new Set([...items.values()].flatMap((it) => it.msgs));
+  const mention = new RegExp(`@${me.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`, "i");
+  const touches = (x) => x.from === me || named(x).includes(me) || mention.test(x.body);
+  // Since when I'm part of each thread: the first message of it that
+  // touches me.
+  const joined = new Map();
+  for (const x of live) {
+    if (!touches(x)) continue;
+    const r = rootOf(x).seq;
+    if (!joined.has(r)) joined.set(r, x.seq);
+  }
+  for (const m of live) {
+    if (m.from === me || m.passed || !m.reply_to || counted.has(m)) continue;
+    const root = rootOf(m);
+    if (root !== m && joined.has(root.seq) && joined.get(root.seq) <= m.seq) add(`thread:${root.seq}`, m.from, m, null);
+  }
+  // Writing in the thread after them means I've caught up with it.
+  for (const m of live) {
+    if (m.from !== me || !m.reply_to) continue;
+    const subject = `thread:${rootOf(m).seq}`;
+    for (const it of items.values()) if (it.subject === subject && !it.msgs.includes(m)) it.msgs.push(m);
+  }
+
+  const doneThreads = new Set([...done].map((seq) => bySeq.get(seq)).filter(Boolean).map((m) => rootOf(m).seq));
 
   const yours = [];
   const waiting = [];
@@ -175,6 +236,10 @@ export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set
     it.msgs.sort((a, b) => a.seq - b.seq);
     const latest = it.msgs.at(-1);
     if (it.msgs.some((m) => done.has(m.seq))) continue;
+    // Done on any message of a thread clears the thread: a reply row, or a
+    // note to me that sits in one. A question to me stays until it's
+    // answered or itself marked done.
+    if (!it.ref && it.msgs[0].kind !== "ask" && doneThreads.has(rootOf(it.msgs[0]).seq)) continue;
     const theirs = it.msgs.filter((m) => m.from !== me);
     const base = {
       key: `${it.subject}|${it.other}`,
@@ -182,14 +247,46 @@ export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set
       ...(theirs.length > 1 ? { times: theirs.length } : {}),
     };
     if (!it.ref) {
+      // A message to the whole room: mine to read until I reply to it, clear
+      // it (`cleared`: my own tidying, which nobody is told of), or a day
+      // passes. A question to the room leaves once anyone
+      // answers it, or someone other than its asker marks it ✓. Marked
+      // `toRoom`, and `asks` for a question, so nothing takes it for one
+      // put to me by name.
+      if (it.subject.startsWith("room:")) {
+        const first = it.msgs[0];
+        if (now - first.ts > ROOM_DAYS * DAY || cleared.has(first.seq) || it.msgs.some((m) => m.from === me)) continue;
+        // A thread I'm part of has rows of its own (the replies to me).
+        if ([...items.values()].some((o) => o.subject === `thread:${first.seq}`)) continue;
+        const asks = first.kind === "ask";
+        if (asks && (live.some((a) => a.reply_to === first.seq && a.from !== first.from) || (doneBy.get(first.seq) ?? []).some((w) => w !== first.from))) continue;
+        yours.push({ key: base.key, seq: first.seq, who: it.other, kind: "note", toRoom: true, ...(asks ? { asks: true } : {}), line: firstLine(first.body), ago: ago(now - first.ts), at: first.ts });
+        continue;
+      }
       // An ask without a pull request: theirs is mine to answer until I
       // reply; mine waits until they do.
       if (now - latest.ts > ASK_DAYS * DAY) continue;
+      // A reply in my thread: mine until I reply after it.
+      if (it.subject.startsWith("thread:")) {
+        const last = theirs.at(-1);
+        if (latest.from !== me) yours.push({ ...base, who: it.other, kind: "note", line: firstLine(last.body), ago: ago(now - last.ts), at: last.ts });
+        continue;
+      }
       const ask = it.msgs[0];
+      const item = { ...base, who: it.other, line: firstLine(ask.body), ago: ago(now - ask.ts), at: ask.ts };
+      // A message to me that isn't a question: mine until I reply.
+      if (ask.kind !== "ask") {
+        if (!it.msgs.some((m) => m.from === me)) yours.push({ ...item, kind: "note" });
+        continue;
+      }
       // A reply from the other side, or a ✓ from someone it was asked of.
       const answered = it.msgs.some((m) => m !== ask && m.from !== ask.from) || (doneBy.get(ask.seq) ?? []).some((w) => w !== ask.from && (named(ask).includes(w) || w === it.other));
-      if (answered) continue;
-      const item = { ...base, who: it.other, line: firstLine(ask.body), ago: ago(now - ask.ts), at: ask.ts };
+      if (answered) {
+        // Their answer to my question is mine to read, until I reply or mark
+        // it done.
+        if (ask.from === me && latest.from !== me) yours.push({ ...base, who: it.other, kind: "answered", line: firstLine(latest.body), ago: ago(now - latest.ts), at: latest.ts });
+        continue;
+      }
       if (ask.from === me) waiting.push({ ...item, kind: "waiting" });
       else yours.push({ ...item, kind: "answer", ...(drafts.has(ask.seq) ? { draft: drafts.get(ask.seq) } : {}) });
       continue;
@@ -280,9 +377,27 @@ export function movesOf({ messages, me, myLogin = null, prs = {}, done = new Set
     else shut.set(k, { ...c, others: [] });
   }
   // Each item carries its message, so a pane whose history no longer holds
-  // it can still open it.
-  const whole = (x) => ({ ...x, from: bySeq.get(x.seq)?.from ?? x.who, body: String(bySeq.get(x.seq)?.body ?? "").slice(0, 2000) });
-  return { yours: once(yours).map(whole), waiting: once(waiting).map(whole), closed: [...shut.values()] };
+  // it can still open it, and for a reply whose message it answers
+  // (`repliedTo`), so the pane can say "replied to" in any room, and the
+  // thread's first message (`thread`), so a reply from the pane goes to the
+  // thread even when the pane's history starts after it.
+  // A review on GitHub of my pull request opens my own message, which can't
+  // be marked done (`clear`): what the pane's Done keeps to take the item off
+  // my list. It names the review, so a newer one shows.
+  const whole = (x) => {
+    const m = bySeq.get(x.seq);
+    const to = m?.reply_to ? bySeq.get(m.reply_to)?.from : undefined;
+    const root = m?.reply_to ? rootOf(m) : null;
+    return {
+      ...x,
+      from: m?.from ?? x.who,
+      body: String(m?.body ?? "").slice(0, 2000),
+      ...(m?.from === me && x.pr ? { clear: `${x.pr.url}|${x.who}@${x.at}` } : {}),
+      ...(to ? { repliedTo: to } : {}),
+      ...(root && root !== m ? { thread: { seq: root.seq, from: root.from, kind: root.kind } } : {}),
+    };
+  };
+  return { yours: once(yours).map(whole), waiting: once(waiting).map(whole).map(({ clear, ...x }) => x), closed: [...shut.values()] };
 }
 
 function reviewed(base, r, pr, prOut, name, { names, signedIn, now }) {
